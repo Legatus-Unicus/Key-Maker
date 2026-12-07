@@ -1,10 +1,14 @@
-# Key Maker
+<div align="center">
+  <img src="KeyMaker/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="128" alt="Key Maker">
 
-**Build your own Android keyboard: custom layouts, custom fonts, your own style.**
+  # Key Maker
 
-[![Android](https://img.shields.io/badge/Android-7.0%2B-3DDC84?logo=android&logoColor=white)](https://github.com/Legatus-Unicus/Key-Maker/releases/latest)
-[![Kotlin](https://img.shields.io/badge/Kotlin-1.9-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org)
-[![Downloads](https://img.shields.io/github/downloads/Legatus-Unicus/Key-Maker/total?color=2563EB&label=Downloads)](https://github.com/Legatus-Unicus/Key-Maker/releases/latest)
+  **Build your own Android keyboard: custom layouts, custom fonts, your own style.**
+
+  [![Android](https://img.shields.io/badge/Android-7.0%2B-3DDC84?logo=android&logoColor=white)](https://github.com/Legatus-Unicus/Key-Maker/releases/latest)
+  [![Kotlin](https://img.shields.io/badge/Kotlin-1.9-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org)
+  [![Downloads](https://img.shields.io/github/downloads/Legatus-Unicus/Key-Maker/total?color=2563EB&label=Downloads)](https://github.com/Legatus-Unicus/Key-Maker/releases/latest)
+</div>
 
 ---
 
