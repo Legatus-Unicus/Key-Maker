@@ -1,67 +1,31 @@
-<div align="center">
-
-<img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="140" alt="Key Maker">
-
 # Key Maker
 
-**Создайте собственную клавиатуру для Android: свои символы, свои шрифты, свой стиль.**
+**Build your own Android keyboard: custom layouts, custom fonts, your own style.**
 
-![Android](https://img.shields.io/badge/Android-7.0%2B-3DDC84?logo=android&logoColor=white)
-![Kotlin](https://img.shields.io/badge/Kotlin-1.9-7F52FF?logo=kotlin&logoColor=white)
-![Build](https://img.shields.io/badge/build-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)
-
-</div>
+[![Android](https://img.shields.io/badge/Android-7.0%2B-3DDC84?logo=android&logoColor=white)](https://github.com/Legatus-Unicus/Key-Maker/releases/latest)
+[![Kotlin](https://img.shields.io/badge/Kotlin-1.9-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org)
+[![Downloads](https://img.shields.io/github/downloads/Legatus-Unicus/Key-Maker/total?color=2563EB&label=Downloads)](https://github.com/Legatus-Unicus/Key-Maker/releases/latest)
 
 ---
 
-## О проекте
+### Download
 
-Key Maker — приложение для телефона, в котором вы сами собираете клавиатуру: открываете пустую раскладку, задаёте символы на клавишах, а потом пользуетесь ею в любом приложении как обычной системной клавиатурой. Можно загрузить файл шрифта (`.ttf` / `.otf`) — и клавиатура создаётся автоматически с символами этого шрифта. В приложении есть заметки, в которых можно писать любыми загруженными шрифтами.
-
-## Возможности
-
-### ⌨️ Конструктор клавиатур
-- Пустая раскладка, в которой вы сами задаёте символ на каждой клавише
-- **Shift**: у каждой клавиши свой обычный и заглавный символ (двойное нажатие — Caps)
-- **Зажатие клавиши**: всплывающее окошко с дополнительными символами
-- Страница символов и цифр, заполненная по умолчанию (её тоже можно менять)
-- Нижний ряд по умолчанию: `?123`, запятая, смена раскладки, пробел, точка, ввод
-- Изменяемая ширина клавиш, добавление и удаление клавиш, строк и страниц
-- Верхняя панель: настройки, буфер обмена, эмодзи
-
-### 🔤 Шрифты
-- Загрузка `.ttf` и `.otf` файлов
-- Автоматическая клавиатура по шрифту: приложение определяет язык и расставляет буквы по классической раскладке (**ЙЦУКЕН** или **QWERTY**)
-- Остальные символы шрифта раскладываются по страницам после `?123`
-
-### 🎨 Оформление
-- Готовые стили и выбор любого цвета для фона, клавиш, текста и клавиши ввода
-- Высота клавиш, промежутки, скругление, размер символов, прозрачность
-- Фоновое фото из галереи
-
-### 📝 Заметки
-- Писать можно любым загруженным шрифтом
-- Цвет листа, цвет текста, размер
-- **Жирный**, *курсив*, <u>подчёркнутый</u>, ~~зачёркнутый~~
-- Выравнивание по левому краю, по центру, по правому
-- Маркированные и нумерованные списки
-
-## Установка
-
-1. Откройте вкладку **Actions** в репозитории → **Build APK** → последний запуск.
-2. Внизу страницы в разделе **Artifacts** скачайте `KeyMaker-apk` и распакуйте архив.
-3. Перенесите `app-debug.apk` на телефон и установите (разрешите установку из неизвестных источников).
-
-## Как подключить клавиатуру
-
-1. Откройте Key Maker → вкладка **Клавиатуры** → кнопка **Включить** → включите «Key Maker» в списке клавиатур.
-2. Нажмите **Выбрать** (или иконку переключения клавиатуры при вводе текста) и выберите Key Maker.
-3. Создайте клавиатуру кнопкой **＋ Новая клавиатура**, настройте её и нажмите **Сделать активной**.
-
-## Технологии
-
-Kotlin, чистый Android SDK (без внешних библиотек), минимальная версия Android 7.0 (API 24).
+Download the latest `.apk` from the **[Releases](https://github.com/Legatus-Unicus/Key-Maker/releases/latest)** page and install it on your Android device.
 
 ---
 
-<div align="center">Сделано с ❤️ для тех, кто любит печатать по-своему</div>
+### Features
+
+* **Layout Builder & Script Presets** — create custom keyboards from scratch or start with built-in layouts (QWERTY, Cyrillic, Arabic, Hebrew, Greek, Georgian, Armenian, Devanagari, Japanese Kana, Korean Hangul, IPA, and more).
+* **Custom Fonts (`.ttf` / `.otf`)** — import any font file, auto-populate keys from its glyphs, and type with custom typography.
+* **Full Key & Theme Customization** — adjust key widths, corner radius, bottom/functional keys, colors, transparency, and background wallpapers.
+* **T9 & Custom Dictionaries** — predictive text, auto-correction, on-device learning, and `.txt` / `.csv` dictionary import.
+* **Built-in Notes & Nested Folders** — rich-text notes with custom fonts, color-coded nested folders, and instant global search.
+* **Full Categorized Emoji Picker** — 1,800+ emojis organized by categories with recents and skin-tone variants.
+* **16 UI Languages** — English, Russian, Ukrainian, Spanish, Italian, Portuguese, French, German, Polish, Hungarian, Turkish, Arabic, Hebrew, Chinese, Korean, and Esperanto.
+* **100% Offline & Private** — zero internet permissions, no telemetry, and no keystroke tracking.
+
+### Quick Setup
+
+1. Install `Key.Maker.1.0.apk` on Android 7.0 or newer.
+2. Open **Key Maker**, enable the keyboard in system settings, and select it as your active input method.
