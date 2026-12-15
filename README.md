@@ -19,7 +19,7 @@
 
 ## About
 
-**Key Maker** is a system keyboard builder and rich-text A4 note/document editor for Android built with zero external dependencies. You can design a layout from scratch or automatically generate one from any font file (`.ttf`, `.otf`, `.ttc`), customize its visual appearance, type with an offline context-aware T9 engine, and write A4-paginated documents with tables, images, and PDF export.
+**Key Maker** is a system keyboard builder and rich-text A4 note/document editor for Android built with zero external dependencies. You can design a layout from scratch or automatically generate one from any font file (`.ttf`, `.otf`), customize its visual appearance, type with an offline context-aware T9 engine, and write A4-paginated documents with tables, images, and PDF export.
 
 ## Key Features
 
