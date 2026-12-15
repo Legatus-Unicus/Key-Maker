@@ -9,6 +9,12 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Legatus-Unicus/Key-Maker/releases/latest">
+    <img src="https://img.shields.io/badge/Download-Latest%20Release%20v2.0-2EA44F?style=for-the-badge&logo=android&logoColor=white" alt="Download Latest Release">
+  </a>
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/Android-7.0%2B-3DDC84?logo=android&logoColor=white" alt="Android">
   <img src="https://img.shields.io/badge/Kotlin-1.9-7F52FF?logo=kotlin&logoColor=white" alt="Kotlin">
   <img src="https://img.shields.io/badge/Languages-16%20UI%20%7C%2015%20T9-5B7CFA" alt="Languages">
