@@ -20,6 +20,11 @@ class GlobalKeyboardSettingsActivity : Activity() {
     private lateinit var previewBox: FrameLayout
     private lateinit var tabBarHost: FrameLayout
     private lateinit var controls: LinearLayout
+    private lateinit var controlsScroll: ScrollView
+    private val tabScrollY = IntArray(2)
+    private var lastTab = 0
+    private var presetScroll: HorizontalScrollView? = null
+    private var presetScrollX = 0
     private lateinit var statusLabel: TextView
     private lateinit var previewKb: Keyboard
     private var tab = 0 // 0 = Вид и размеры, 1 = Поведение и ввод
@@ -71,11 +76,11 @@ class GlobalKeyboardSettingsActivity : Activity() {
         controls = LinearLayout(this)
         controls.orientation = LinearLayout.VERTICAL
         controls.setPadding(dp(2), dp(8), dp(2), dp(24))
-        val sv = ScrollView(this)
-        sv.isVerticalScrollBarEnabled = true
-        sv.isScrollbarFadingEnabled = false
-        sv.addView(controls)
-        root.addView(sv, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        controlsScroll = ScrollView(this)
+        controlsScroll.isVerticalScrollBarEnabled = true
+        controlsScroll.isScrollbarFadingEnabled = false
+        controlsScroll.addView(controls)
+        root.addView(controlsScroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
         setContentView(root)
         renderAll()
@@ -164,9 +169,16 @@ class GlobalKeyboardSettingsActivity : Activity() {
             FrameLayout.LayoutParams(MATCH, WRAP)
         )
 
+        if (::controlsScroll.isInitialized) tabScrollY[lastTab] = controlsScroll.scrollY
+        presetScroll?.let { presetScrollX = it.scrollX }
+        presetScroll = null
+        lastTab = tab
+
         controls.removeAllViews()
         if (tab == 0) renderStyleTab(allKbs.size, globalCount, customCount)
         else renderBehaviorTab()
+
+        if (::controlsScroll.isInitialized) controlsScroll.restoreScrollInstant(tabScrollY[tab])
     }
 
     private fun renderStyleTab(totalKbs: Int, globalCount: Int, customCount: Int) {
@@ -237,6 +249,8 @@ class GlobalKeyboardSettingsActivity : Activity() {
             grid.addView(rowTop, lp())
             grid.addView(rowBot, lp(top = 2))
             hs.addView(grid)
+            presetScroll = hs
+            hs.restoreScrollInstant(presetScrollX)
             inner.addView(hs, lp())
 
             inner.addView(softButton(tr("🎨  Подобрать стиль по своему цвету"), C.BLUE) {

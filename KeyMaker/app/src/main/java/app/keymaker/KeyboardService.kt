@@ -2,6 +2,7 @@ package app.keymaker
 
 import android.annotation.SuppressLint
 import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -34,6 +35,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.hypot
 
 class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSessionListener {
@@ -49,7 +52,8 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
 
     private class AutoCorrectUndo(
         val original: String,
-        val replacementWithSpace: String
+        val replacementWithSpace: String,
+        val prevWord: String = ""
     )
 
     private class PointerState(
@@ -57,6 +61,8 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         val holder: KeyViewHolder,
         val capturedText: String,
         val capturedHolds: List<String>,
+        val downLocalX: Float,
+        val downLocalY: Float,
         var downRawX: Float,
         var downRawY: Float,
         var lastRawX: Float,
@@ -73,6 +79,49 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         private val holders = ArrayList<KeyViewHolder>()
         private val pointers = LinkedHashMap<Int, PointerState>()
         private val moveSlop = dp(12).toFloat()
+        private var avgKeyW = dp(36).toFloat()
+        private var avgKeyH = dp(50).toFloat()
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            super.onLayout(changed, left, top, right, bottom)
+            syncExactKeyMetrics()
+        }
+
+        private fun syncExactKeyMetrics() {
+            if (holders.isEmpty() || mode != 0 || width <= 0 || height <= 0) return
+            val surfW = width.toFloat().coerceAtLeast(1f)
+            val surfH = height.toFloat().coerceAtLeast(1f)
+            val centers = HashMap<Char, Pair<Float, Float>>(holders.size * 2)
+            for (h in holders) {
+                val low = h.key.lower.lowercase()
+                if (low.length == 1 && !Keyboard.isSpecial(low) && h.cell.width > 0 && h.cell.height > 0) {
+                    val r = rectInSurface(h.cell)
+                    centers[low[0]] = (r.centerX() / surfW) to (r.centerY() / surfH)
+                }
+            }
+            if (centers.isNotEmpty()) t9.updateExactKeyCenters(centers)
+        }
+
+        private fun makeTapFor(text: String, localX: Float, localY: Float): TouchTap? {
+            if (text.length != 1 || Keyboard.isSpecial(text) || width <= 0 || height <= 0) return null
+            val ch = text[0].lowercaseChar()
+            return TouchTap(ch, localX / width.toFloat(), localY / height.toFloat())
+        }
+
+        fun hasActiveBackspaceRepeat(): Boolean =
+            pointers.values.any { it.capturedText == "{BS}" && it.repeatR != null }
+
+        fun cancelNonBackspacePointers() {
+            val it = pointers.entries.iterator()
+            while (it.hasNext()) {
+                val st = it.next().value
+                if (st.capturedText == "{BS}" && st.repeatR != null) continue
+                st.longR?.let { r -> handler.removeCallbacks(r) }
+                st.repeatR?.let { r -> handler.removeCallbacks(r) }
+                st.holder.visual.alpha = 1f
+                it.remove()
+            }
+        }
 
         fun setContent(pageView: View, keyHolders: List<KeyViewHolder>) {
             cancelAllPointers()
@@ -165,7 +214,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
                 if (Keyboard.isSpecial(t)) {
                     exec(t)
                 } else {
-                    commit(t)
+                    commit(t, makeTapFor(t, st.downLocalX, st.downLocalY))
                 }
             }
         }
@@ -205,6 +254,8 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
                         holder = holder,
                         capturedText = t,
                         capturedHolds = holds,
+                        downLocalX = x,
+                        downLocalY = y,
                         downRawX = rawX,
                         downRawY = rawY,
                         lastRawX = rawX,
@@ -348,7 +399,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
                             exec(st.capturedText)
                         } else {
                             hideKeyPreview(65L)
-                            commit(st.capturedText)
+                            commit(st.capturedText, makeTapFor(st.capturedText, st.downLocalX, st.downLocalY))
                         }
                     }
                     return true
@@ -388,6 +439,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
 
     private var touchSurface: TouchKeyboardSurface? = null
     private var kb: Keyboard? = null
+    private var loadedT9Ver: Long = -1L
     private var activeTheme: Theme = Theme()
     private var t9Cfg: T9Config = T9Config()
     private var tf: Typeface? = null
@@ -410,14 +462,26 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
 
     // T9 state
     private var currentWord = ""
+    private var currentPrevWord = ""
+    private var currentPrev2Word = ""
     private var currentSuggestions: List<String> = emptyList()
     private var currentAutoCorrect: String? = null
+    private var currentLiteralTyped: String? = null
+    private var currentReplacePrevWord: String? = null
+    private var currentLayoutFix: String? = null
+    private var currentIsNextWord: Boolean = false
+    private var toolbarForcedOnNextWord: Boolean = false
+    private var currentWordTaps = ArrayList<TouchTap>(16)
     private var lastAutoCorrect: AutoCorrectUndo? = null
     private var spellSession: SpellCheckerSession? = null
     private var spellWordRequested: String = ""
     private var systemSpellCacheWord: String = ""
     private var systemSpellCache: List<String> = emptyList()
     private var systemSpellCacheKnown: Boolean = false
+    private val predictExecutor = Executors.newSingleThreadExecutor()
+    private val predictGen = AtomicLong(0L)
+    @Volatile private var cachedPredKey: String = ""
+    @Volatile private var cachedPredResult: T9Result? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -430,11 +494,29 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         cm.addPrimaryClipChangedListener { grabClip() }
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            val aggressive = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
+            Store.trimMemory(aggressive)
+            T9Engine.trimSharedCaches(aggressive)
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        Store.trimMemory(aggressive = true)
+        T9Engine.trimSharedCaches(aggressive = true)
+    }
+
     override fun onDestroy() {
         dismissPop()
         hideKeyPreview(0L)
         closeSpellSession()
         t9.flushLearned()
+        predictGen.incrementAndGet()
+        predictExecutor.shutdownNow()
         handler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
@@ -671,10 +753,23 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        dismissPop()
-        hideKeyPreview(0L)
         lastAutoCorrect = null
         manualShiftOff = false
+        currentWordTaps.clear()
+        toolbarForcedOnNextWord = false
+        val isNoteFastSwitch = info?.extras?.getBoolean("km_note_editor", false) == true
+        if (::root.isInitialized && isNoteFastSwitch && touchSurface != null && panel == 0 && kb != null &&
+            store.t9Version() == loadedT9Ver
+        ) {
+            // Instant zero-rebuild path when switching pages/cells inside NoteEditorActivity:
+            // NEVER destroy TouchKeyboardSurface or cancel active fingers mid-typing!
+            if (shift == 1) shift = 0
+            updateAutoCaps(renderIfChanged = true)
+            refreshT9()
+            return
+        }
+        dismissPop()
+        hideKeyPreview(0L)
         if (::root.isInitialized) {
             panel = 0
             mode = 0
@@ -691,10 +786,25 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
     override fun onFinishInputView(finishingInput: Boolean) {
         dismissPop()
         hideKeyPreview(0L)
-        touchSurface?.cancelAllPointers()
+        val keepBsAcrossPage = finishingInput &&
+            currentInputEditorInfo?.extras?.getBoolean("km_note_editor", false) == true &&
+            touchSurface?.hasActiveBackspaceRepeat() == true
+        if (keepBsAcrossPage) {
+            touchSurface?.cancelNonBackspacePointers()
+        } else {
+            touchSurface?.cancelAllPointers()
+        }
         t9.flushLearned()
         lastAutoCorrect = null
         super.onFinishInputView(finishingInput)
+    }
+
+    override fun onWindowHidden() {
+        dismissPop()
+        hideKeyPreview(0L)
+        touchSurface?.cancelAllPointers()
+        t9.flushLearned()
+        super.onWindowHidden()
     }
 
     override fun onUpdateSelection(
@@ -710,6 +820,9 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         // Cursor moved explicitly (e.g. tapped into empty field or start of note)
         if (newSelStart == newSelEnd && (oldSelStart != newSelStart || oldSelEnd != newSelEnd)) {
             manualShiftOff = false
+            if (kotlin.math.abs(newSelStart - oldSelStart) > 1) {
+                currentWordTaps.clear()
+            }
             updateAutoCaps(renderIfChanged = true)
             refreshT9()
         }
@@ -718,11 +831,12 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
     private fun load() {
         I18n.init(this)
         kb = store.activeKeyboard()
+        loadedT9Ver = store.t9Version()
         activeTheme = kb?.let { store.effectiveTheme(it) } ?: store.globalKeyboardTheme()
-        t9Cfg = store.t9Config()
+        t9Cfg = store.effectiveT9Config(kb)
         tf = store.typeface(kb?.font)
-        t9.ensureLoaded()
         t9.setKeyboard(kb)
+        t9.ensureLoaded()
         openSpellSessionIfNeeded()
     }
 
@@ -748,9 +862,11 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         if (!isAutoCapEligibleField()) return false
         val ic = currentInputConnection ?: return activeTheme.autoCapStart
         val before = ic.getTextBeforeCursor(24, 0)?.toString() ?: ""
+        val noCapStart = currentInputEditorInfo?.extras?.getBoolean("km_no_auto_cap_start", false) == true
 
         // Start of text (empty field or only whitespace/newlines before cursor)
         if (before.isEmpty() || before.all { it == ' ' || it == '\t' || it == '\n' }) {
+            if (noCapStart && !before.contains('\n')) return false
             return activeTheme.autoCapStart
         }
 
@@ -790,30 +906,70 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
     }
 
     // ---------- T9 Prediction & Suggestion Bar ----------
+    private fun activeTapsFor(word: String): List<TouchTap>? {
+        if (currentWordTaps.size != word.length) return null
+        val low = word.lowercase()
+        for (i in low.indices) {
+            if (currentWordTaps[i].ch != low[i]) return null
+        }
+        return currentWordTaps
+    }
+
     private fun refreshT9() {
         if (!::topStrip.isInitialized) return
         if (!t9Cfg.enabled || panel != 0 || mode != 0 || kb == null) {
             currentWord = ""
+            currentPrevWord = ""
+            currentPrev2Word = ""
             currentSuggestions = emptyList()
             currentAutoCorrect = null
+            currentLiteralTyped = null
+            currentReplacePrevWord = null
+            currentLayoutFix = null
+            currentIsNextWord = false
             renderTopStrip()
             return
         }
 
         val ic = currentInputConnection
-        val before = ic?.getTextBeforeCursor(48, 0)?.toString() ?: ""
-        val after = ic?.getTextAfterCursor(1, 0)?.toString() ?: ""
+        val before = try { ic?.getTextBeforeCursor(128, 0)?.toString() ?: "" } catch (_: Exception) { "" }
+        val after = try { ic?.getTextAfterCursor(1, 0)?.toString() ?: "" } catch (_: Exception) { "" }
         val midWord = after.isNotEmpty() && t9.isWordChar(after.codePointAt(0))
         val word = if (midWord) "" else t9.extractTrailingWord(before)
+        val (prev2, prev) = if (midWord) ("" to "") else t9.extractPreviousTwoWords(before)
 
         currentWord = word
+        currentPrevWord = prev
+        currentPrev2Word = prev2
+
         if (word.isEmpty()) {
-            currentSuggestions = emptyList()
+            predictGen.incrementAndGet()
+            cachedPredKey = ""
+            cachedPredResult = null
+            currentWordTaps.clear()
             currentAutoCorrect = null
+            currentLiteralTyped = null
+            currentReplacePrevWord = null
+            currentLayoutFix = null
+            if (t9Cfg.nextWordPredict && !toolbarForcedOnNextWord && prev.isNotEmpty() &&
+                (before.endsWith(" ") || before.endsWith("\t"))
+            ) {
+                val nextWords = t9.predictNextWords(prev, capitalizeFirst = shift != 0, prev2Word = prev2)
+                if (nextWords.isNotEmpty()) {
+                    currentSuggestions = nextWords
+                    currentIsNextWord = true
+                    renderTopStrip()
+                    return
+                }
+            }
+            currentSuggestions = emptyList()
+            currentIsNextWord = false
             renderTopStrip()
             return
         }
 
+        toolbarForcedOnNextWord = false
+        currentIsNextWord = false
         val cacheMatch = word.equals(systemSpellCacheWord, ignoreCase = true)
         val cachedSys = if (cacheMatch) systemSpellCache else emptyList()
         val cachedKnown = cacheMatch && systemSpellCacheKnown
@@ -834,24 +990,118 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
     }
 
     private fun applyT9Prediction(word: String, sysExtras: List<String>, sysKnown: Boolean = false) {
-        val res = t9.predict(word, sysExtras, sysKnown)
-        currentSuggestions = res.suggestions
-        currentAutoCorrect = if (t9Cfg.autoCorrect) res.autoCorrect else null
-        renderTopStrip()
+        val gen = predictGen.incrementAndGet()
+        val prevSnap = currentPrevWord
+        val prev2Snap = currentPrev2Word
+        val tapsSnap = activeTapsFor(word)?.toList()
+        val cfgSnap = t9Cfg.copy()
+        val extrasSnap = if (sysExtras.isEmpty()) emptyList() else sysExtras.toList()
+        val predKey = "$word\u0000$prevSnap\u0000$prev2Snap"
+
+        if (predictExecutor.isShutdown) return
+        try {
+            predictExecutor.execute {
+                if (predictGen.get() != gen) return@execute
+                val res = try {
+                    t9.predict(
+                        rawWord = word,
+                        prevWord = prevSnap,
+                        taps = tapsSnap,
+                        systemExtras = extrasSnap,
+                        systemKnown = sysKnown,
+                        prev2Word = prev2Snap,
+                        cfg = cfgSnap
+                    )
+                } catch (_: Throwable) {
+                    T9Result(emptyList())
+                }
+                if (predictGen.get() != gen) return@execute
+                cachedPredKey = predKey
+                cachedPredResult = res
+                handler.post {
+                    if (predictGen.get() != gen) return@post
+                    currentSuggestions = res.suggestions
+                    currentAutoCorrect = if (t9Cfg.autoCorrect) res.autoCorrect else null
+                    currentLiteralTyped = res.literalTyped
+                    currentReplacePrevWord = res.replacePrevWord
+                    currentLayoutFix = res.layoutFix
+                    currentIsNextWord = false
+                    renderTopStrip()
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
-    private fun applySuggestion(suggestion: String, appendSpace: Boolean = true) {
+    private fun applySuggestion(suggestion: String, appendSpace: Boolean = true, isLiteralKeep: Boolean = false) {
         val ic = currentInputConnection ?: return
-        val before = ic.getTextBeforeCursor(48, 0)?.toString() ?: ""
+        val before = ic.getTextBeforeCursor(128, 0)?.toString() ?: ""
         val word = t9.extractTrailingWord(before)
-        if (word.isNotEmpty()) {
-            ic.deleteSurroundingText(word.length, 0)
-        }
+        val (prev2, prev) = t9.extractPreviousTwoWords(before)
+        val tapsSnap = activeTapsFor(word)?.toList()
+        val isPairReplace = !isLiteralKeep &&
+            currentReplacePrevWord != null &&
+            suggestion.equals(currentReplacePrevWord, ignoreCase = true) &&
+            prev.isNotEmpty()
+
         val toCommit = if (appendSpace) "$suggestion " else suggestion
-        ic.commitText(toCommit, 1)
-        lastAutoCorrect = null
+        if (isPairReplace) {
+            var delLen = word.length
+            var idx = before.length - word.length
+            while (idx > 0 && !t9.isWordChar(before.codePointBefore(idx))) {
+                val step = Character.charCount(before.codePointBefore(idx))
+                idx -= step
+                delLen += step
+            }
+            delLen += prev.length
+            val origSpan = before.takeLast(delLen.coerceAtMost(before.length))
+            if (delLen > 0) ic.deleteSurroundingText(delLen, 0)
+            ic.commitText(toCommit, 1)
+            lastAutoCorrect = if (t9Cfg.undoAutoCorrectOnBackspace) AutoCorrectUndo(origSpan, toCommit, prev2) else null
+        } else {
+            if (word.isNotEmpty()) {
+                ic.deleteSurroundingText(word.length, 0)
+            }
+            ic.commitText(toCommit, 1)
+            lastAutoCorrect = null
+        }
+
         manualShiftOff = false
-        if (t9Cfg.learn) t9.learnWord(suggestion, 2, explicit = true)
+        currentWordTaps.clear()
+        toolbarForcedOnNextWord = false
+        if (isLiteralKeep) {
+            t9.markRejected(suggestion, prev)
+            if (t9Cfg.learn) {
+                t9.learnWord(
+                    rawWord = suggestion,
+                    prevWord = prev,
+                    weight = 2,
+                    explicit = true,
+                    prev2Word = prev2,
+                    taps = tapsSnap,
+                    calibrateTouch = t9Cfg.touchCalibration
+                )
+            }
+        } else if (t9Cfg.learn) {
+            if (suggestion.contains(' ')) {
+                val parts = suggestion.split(' ').filter { it.isNotEmpty() }
+                if (parts.size == 2) {
+                    val basePrev = if (isPairReplace) prev2 else prev
+                    t9.learnWord(parts[0], basePrev, 1, explicit = true)
+                    t9.learnWord(parts[1], parts[0], 2, explicit = true, prev2Word = basePrev)
+                }
+            } else {
+                t9.learnWord(
+                    rawWord = suggestion,
+                    prevWord = if (isPairReplace) prev2 else prev,
+                    weight = 2,
+                    explicit = true,
+                    prev2Word = if (isPairReplace) "" else prev2,
+                    taps = if (isPairReplace) null else tapsSnap,
+                    calibrateTouch = t9Cfg.touchCalibration
+                )
+            }
+        }
         if (shift == 1) {
             shift = 0
             refreshShiftInPlace()
@@ -914,7 +1164,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             return
         }
         val th = activeTheme
-        val showSuggestions = t9Cfg.enabled && panel == 0 && mode == 0 && currentWord.isNotEmpty() && currentSuggestions.isNotEmpty()
+        val showSuggestions = t9Cfg.enabled && panel == 0 && mode == 0 && (currentSuggestions.isNotEmpty() || currentLiteralTyped != null)
         val hasMultiPages = panel == 0 && ((mode == 0 && k.letterPages.size > 1) || (mode == 1 && k.symbols.size > 1))
 
         if (!th.toolbar && !showSuggestions && !hasMultiPages) {
@@ -939,18 +1189,63 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         }
 
         val fg = if (th.bgImage != null) 0xFFFFFFFF.toInt() else contrast(th.bg)
-        val ordered = ArrayList<String>()
-        // Put the primary/autocorrect suggestion in the center when there are 2+ suggestions (Gboard layout)
-        if (currentSuggestions.size >= 2) {
-            ordered.add(currentSuggestions[1])
-            ordered.add(currentSuggestions[0])
-            if (currentSuggestions.size >= 3) ordered.add(currentSuggestions[2])
-        } else {
-            ordered.addAll(currentSuggestions)
+
+        if (currentIsNextWord && th.toolbar) {
+            val tbBtn = TextView(this)
+            tbBtn.text = "≡"
+            tbBtn.textSize = 18f
+            tbBtn.gravity = Gravity.CENTER
+            tbBtn.setTextColor(fg)
+            tbBtn.alpha = 0.72f
+            tbBtn.setOnClickListener {
+                vibrate(tbBtn)
+                toolbarForcedOnNextWord = true
+                currentSuggestions = emptyList()
+                currentIsNextWord = false
+                renderTopStrip()
+            }
+            row.addView(tbBtn, LinearLayout.LayoutParams(dp(34), MATCH))
+            val div = View(this)
+            div.setBackgroundColor(withAlpha(fg, 22))
+            val dlp = LinearLayout.LayoutParams(dp(1), dp(18))
+            dlp.setMargins(dp(1), 0, dp(2), 0)
+            row.addView(div, dlp)
         }
 
+        val slots = ArrayList<Triple<String, String, Int>>()
+        val lit = currentLiteralTyped
         val autoTarget = currentAutoCorrect
-        ordered.forEachIndexed { idx, word ->
+
+        fun dispLabel(w: String): String =
+            if (currentLayoutFix != null && w.equals(currentLayoutFix, ignoreCase = true)) "⇄ $w" else w
+
+        if (lit != null) {
+            slots.add(Triple("«$lit»", lit, 1))
+            if (currentSuggestions.isNotEmpty()) {
+                val primary = currentSuggestions[0]
+                val isAuto = autoTarget != null && primary.equals(autoTarget, ignoreCase = true)
+                slots.add(Triple(dispLabel(primary), primary, if (isAuto) 2 else 0))
+            }
+            if (currentSuggestions.size >= 2) {
+                val second = currentSuggestions[1]
+                slots.add(Triple(dispLabel(second), second, 0))
+            }
+        } else {
+            val ordered = ArrayList<String>()
+            if (currentSuggestions.size >= 2) {
+                ordered.add(currentSuggestions[1])
+                ordered.add(currentSuggestions[0])
+                if (currentSuggestions.size >= 3) ordered.add(currentSuggestions[2])
+            } else {
+                ordered.addAll(currentSuggestions)
+            }
+            for (w in ordered) {
+                val isAuto = autoTarget != null && w.equals(autoTarget, ignoreCase = true)
+                slots.add(Triple(dispLabel(w), w, if (isAuto) 2 else 0))
+            }
+        }
+
+        slots.forEachIndexed { idx, (displayTxt, word, flags) ->
             if (idx > 0) {
                 val div = View(this)
                 div.setBackgroundColor(withAlpha(fg, 22))
@@ -958,28 +1253,35 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
                 dlp.setMargins(dp(2), 0, dp(2), 0)
                 row.addView(div, dlp)
             }
-            val isAuto = autoTarget != null && word.equals(autoTarget, ignoreCase = true)
+            val isLiteral = flags == 1
+            val isAuto = flags == 2
             val tv = TextView(this)
-            tv.text = word
+            tv.text = displayTxt
             tv.gravity = Gravity.CENTER
             tv.maxLines = 1
             tv.ellipsize = TextUtils.TruncateAt.END
-            tv.textSize = 15.5f
-            tv.setPadding(dp(8), dp(4), dp(8), dp(4))
+            tv.textSize = if (isLiteral) 14.5f else 15.5f
+            tv.setPadding(dp(6), dp(4), dp(6), dp(4))
             tv.setTextColor(fg)
-            tv.alpha = if (isAuto) 1f else 0.85f
+            tv.alpha = when {
+                isAuto -> 1f
+                isLiteral -> 0.78f
+                else -> 0.86f
+            }
             tv.background = null
             tv.setTypeface(tf ?: Typeface.DEFAULT, if (isAuto) Typeface.BOLD else Typeface.NORMAL)
             tv.setOnClickListener {
                 vibrate(tv)
-                applySuggestion(word, appendSpace = true)
+                applySuggestion(word, appendSpace = true, isLiteralKeep = isLiteral)
             }
-            tv.setOnLongClickListener {
-                vibrate(tv, true)
-                t9.unlearnWord(word)
-                Toast.makeText(this, tr("Удалено из выученных: {0}", word), Toast.LENGTH_SHORT).show()
-                refreshT9()
-                true
+            if (!isLiteral) {
+                tv.setOnLongClickListener {
+                    vibrate(tv, true)
+                    t9.unlearnWord(word)
+                    Toast.makeText(this, tr("Удалено из выученных: {0}", word), Toast.LENGTH_SHORT).show()
+                    refreshT9()
+                    true
+                }
             }
             row.addView(tv, LinearLayout.LayoutParams(0, MATCH, 1f))
         }
@@ -1580,14 +1882,14 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         dismissPop()
         val ic = currentInputConnection ?: return
         val undo = lastAutoCorrect
-        if (!repeating && undo != null) {
+        if (!repeating && undo != null && t9Cfg.undoAutoCorrectOnBackspace) {
             val before = ic.getTextBeforeCursor(undo.replacementWithSpace.length + 2, 0)?.toString() ?: ""
             if (before.endsWith(undo.replacementWithSpace)) {
                 ic.deleteSurroundingText(undo.replacementWithSpace.length, 0)
                 ic.commitText(undo.original, 1)
                 lastAutoCorrect = null
-                // User rejected auto-correction -> learn their original word strongly!
-                if (t9Cfg.learn) t9.learnWord(undo.original, 3, explicit = true)
+                currentWordTaps.clear()
+                t9.markRejected(undo.original, undo.prevWord)
                 manualShiftOff = false
                 updateAutoCaps(renderIfChanged = true)
                 refreshT9()
@@ -1597,6 +1899,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         }
 
         lastAutoCorrect = null
+        if (currentWordTaps.isNotEmpty()) currentWordTaps.removeAt(currentWordTaps.size - 1)
         sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
         manualShiftOff = false
         handler.post {
@@ -1607,31 +1910,67 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
 
     private fun handleSpace() {
         val ic = currentInputConnection ?: return
-        val before = ic.getTextBeforeCursor(48, 0)?.toString() ?: ""
+        val before = ic.getTextBeforeCursor(128, 0)?.toString() ?: ""
         val word = t9.extractTrailingWord(before)
+        val (prev2, prev) = t9.extractPreviousTwoWords(before)
+        val tapsSnap = activeTapsFor(word)?.toList()
 
-        if (t9Cfg.enabled && word.length >= 2) {
-            val cacheMatch = word.equals(systemSpellCacheWord, ignoreCase = true)
-            val cachedSys = if (cacheMatch) systemSpellCache else emptyList()
-            val cachedKnown = cacheMatch && systemSpellCacheKnown
-            val res = t9.predict(word, cachedSys, cachedKnown)
+        if (t9Cfg.enabled && word.isNotEmpty()) {
+            val predKey = "$word\u0000$prev\u0000$prev2"
+            val precomputed = if (cachedPredKey == predKey) cachedPredResult else null
+            val res = precomputed ?: run {
+                val cacheMatch = word.equals(systemSpellCacheWord, ignoreCase = true)
+                val cachedSys = if (cacheMatch) systemSpellCache else emptyList()
+                val cachedKnown = cacheMatch && systemSpellCacheKnown
+                t9.predict(word, prev, tapsSnap, cachedSys, cachedKnown, prev2, t9Cfg)
+            }
             val auto = if (t9Cfg.autoCorrect) res.autoCorrect else null
             if (auto != null && !auto.equals(word, ignoreCase = true)) {
                 ic.deleteSurroundingText(word.length, 0)
                 val replaced = "$auto "
                 ic.commitText(replaced, 1)
-                lastAutoCorrect = AutoCorrectUndo(word, replaced)
-                if (t9Cfg.learn) t9.learnWord(auto, 1, explicit = false)
+                lastAutoCorrect = if (t9Cfg.undoAutoCorrectOnBackspace) AutoCorrectUndo(word, replaced, prev) else null
+                if (t9Cfg.learn) {
+                    if (auto.contains(' ')) {
+                        val parts = auto.split(' ').filter { it.isNotEmpty() }
+                        if (parts.size == 2) {
+                            t9.learnWord(parts[0], prev, 1, explicit = false, prev2Word = prev2)
+                            t9.learnWord(parts[1], parts[0], 1, explicit = false, prev2Word = prev)
+                        }
+                    } else if (!res.isSnippet) {
+                        t9.learnWord(
+                            rawWord = auto,
+                            prevWord = prev,
+                            weight = 1,
+                            explicit = false,
+                            prev2Word = prev2,
+                            taps = if (res.layoutFix == null) tapsSnap else null,
+                            calibrateTouch = t9Cfg.touchCalibration
+                        )
+                    }
+                }
             } else {
                 ic.commitText(" ", 1)
                 lastAutoCorrect = null
-                if (t9Cfg.learn) t9.learnWord(word, 1, explicit = false)
+                if (t9Cfg.learn && word.length >= 2) {
+                    t9.learnWord(
+                        rawWord = word,
+                        prevWord = prev,
+                        weight = 1,
+                        explicit = false,
+                        prev2Word = prev2,
+                        taps = tapsSnap,
+                        calibrateTouch = t9Cfg.touchCalibration
+                    )
+                }
             }
         } else {
             ic.commitText(" ", 1)
             lastAutoCorrect = null
         }
 
+        currentWordTaps.clear()
+        toolbarForcedOnNextWord = false
         manualShiftOff = false
         if (shift == 1) {
             shift = 0
@@ -1641,7 +1980,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         refreshT9()
     }
 
-    private fun commit(t: String) {
+    private fun commit(t: String, tap: TouchTap? = null) {
         if (Keyboard.isSpecial(t)) {
             exec(t)
             return
@@ -1649,11 +1988,31 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         val ic = currentInputConnection ?: return
         lastAutoCorrect = null
         manualShiftOff = false
+        toolbarForcedOnNextWord = false
 
-        // Learn word if user types punctuation right after a word
         val isWordBoundaryPunct = t.length == 1 && !t9.isWordChar(t.codePointAt(0))
-        if (isWordBoundaryPunct && t9Cfg.learn && currentWord.length >= 2) {
-            t9.learnWord(currentWord, 1, explicit = false)
+        if (isWordBoundaryPunct) {
+            if (t9Cfg.learn && currentWord.length >= 2) {
+                t9.learnWord(
+                    rawWord = currentWord,
+                    prevWord = currentPrevWord,
+                    weight = 1,
+                    explicit = false,
+                    prev2Word = currentPrev2Word,
+                    taps = activeTapsFor(currentWord)?.toList(),
+                    calibrateTouch = t9Cfg.touchCalibration
+                )
+            }
+            currentWordTaps.clear()
+        } else if (tap != null && t.length == 1) {
+            if (currentWord.isEmpty()) currentWordTaps.clear()
+            if (currentWordTaps.size == currentWord.length) {
+                currentWordTaps.add(tap)
+            } else {
+                currentWordTaps.clear()
+            }
+        } else {
+            currentWordTaps.clear()
         }
 
         ic.commitText(t, 1)
@@ -1872,7 +2231,8 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             "{ENTER}" -> {
                 if (ic == null) return
                 lastAutoCorrect = null
-                if (t9Cfg.learn && currentWord.length >= 2) t9.learnWord(currentWord, 1, explicit = false)
+                if (t9Cfg.learn && currentWord.length >= 2) t9.learnWord(currentWord, currentPrevWord, 1, explicit = false)
+                currentWordTaps.clear()
                 val ei = currentInputEditorInfo
                 val action = if (ei != null) ei.imeOptions and EditorInfo.IME_MASK_ACTION else EditorInfo.IME_ACTION_NONE
                 val noAction = ei == null || (ei.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0 ||

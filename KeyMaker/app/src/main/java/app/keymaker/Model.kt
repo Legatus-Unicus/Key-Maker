@@ -265,17 +265,43 @@ class T9Config(
     var enabled: Boolean = true,
     var autoCorrect: Boolean = true,
     var learn: Boolean = true,
-    var useSystemSpell: Boolean = true
+    var useSystemSpell: Boolean = true,
+    var nextWordPredict: Boolean = true,
+    var undoAutoCorrectOnBackspace: Boolean = true,
+    var contextRealWord: Boolean = true,
+    var touchCalibration: Boolean = true,
+    var layoutSwitchDetect: Boolean = true,
+    var autoDiacritics: Boolean = true
 ) {
-    fun copy(): T9Config = T9Config(enabled, autoCorrect, learn, useSystemSpell)
+    fun copy(): T9Config = T9Config(
+        enabled,
+        autoCorrect,
+        learn,
+        useSystemSpell,
+        nextWordPredict,
+        undoAutoCorrectOnBackspace,
+        contextRealWord,
+        touchCalibration,
+        layoutSwitchDetect,
+        autoDiacritics
+    )
 }
+
+class TouchCalKey(
+    var meanDx: Float = 0f,
+    var meanDy: Float = 0f,
+    var varX: Float = 0.0020f,
+    var varY: Float = 0.0020f,
+    var count: Int = 0
+)
 
 class CustomDictInfo(
     var id: String,
     var name: String,
     var fileName: String,
     var wordCount: Int,
-    var enabled: Boolean = true
+    var enabled: Boolean = true,
+    var packCode: String? = null
 )
 
 class GlobalControlsConfig(
@@ -304,7 +330,13 @@ class Keyboard(
     var syncedRightEdge: Int = -1,
     var autoCapStartOverride: Int = -1,    // -1 = как в общих, 0 = выкл, 1 = вкл
     var autoCapSentenceOverride: Int = -1, // -1 = как в общих, 0 = выкл, 1 = вкл
-    var autoReturnSymOverride: Int = -1    // -1 = как в общих, 0 = выкл, 1 = вкл
+    var autoReturnSymOverride: Int = -1,   // -1 = как в общих, 0 = выкл, 1 = вкл
+    var t9EnabledOverride: Int = -1,       // -1 = как в общих, 0 = выкл, 1 = вкл
+    var t9AutoCorrectOverride: Int = -1,   // -1 = как в общих, 0 = выкл, 1 = вкл
+    var t9DictMode: Int = 0,               // 0 = авто (все активные), 1 = только свои + самообучение, 2 = выбранные
+    var t9DictIds: MutableList<String> = mutableListOf(),
+    var holdHintModeOverride: Int = -1,    // -1 = как в общих, 0 = выкл, 1 = точка, 2 = 1-й символ
+    var t9UndoAutoCorrectOverride: Int = -1 // -1 = как в общих, 0 = выкл, 1 = вкл
 ) {
     var letters: Page
         get() {
@@ -430,9 +462,11 @@ class NoteStyle(
     var bg: Int = 0xFFFFF8E7.toInt(),
     var fg: Int = 0xFF1B1B1B.toInt(),
     var size: Float = 22f,
-    var font: String? = null
+    var font: String? = null,
+    var defaultLayoutMode: Int = 2, // 0 = сплошной лист, 1 = по страницам, 2 = спрашивать
+    var lineSpacing: Float = 1.15f
 ) {
-    fun copy(): NoteStyle = NoteStyle(bg, fg, size, font)
+    fun copy(): NoteStyle = NoteStyle(bg, fg, size, font, defaultLayoutMode, lineSpacing)
 
     companion object {
         fun presets(): List<Pair<String, Pair<Int, Int>>> = listOf(
@@ -476,10 +510,13 @@ class Note(
     var size: Float = 22f,
     var spans: String = "[]",
     var customStyle: Boolean = false,
-    var folderId: String? = null
+    var folderId: String? = null,
+    var pagedMode: Boolean = false,
+    var docJson: String = "",
+    var lineSpacing: Float = 1.15f
 ) {
     fun effectiveStyle(global: NoteStyle): NoteStyle =
-        if (customStyle) NoteStyle(bg, fg, size, font) else global
+        if (customStyle) NoteStyle(bg, fg, size, font, global.defaultLayoutMode, lineSpacing) else global
 }
 
 object Defaults {

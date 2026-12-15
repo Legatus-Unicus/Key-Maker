@@ -29,6 +29,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.util.UUID
+import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private lateinit var store: Store
@@ -41,6 +42,7 @@ class MainActivity : Activity() {
     private var currentNoteFolderId: String? = null
     private var noteSearchQuery: String = ""
     private var setupExpanded = false
+    private val bgExecutor = Executors.newSingleThreadExecutor()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -151,6 +153,14 @@ class MainActivity : Activity() {
     private var resumedOnce = false
     private var shownTab = -1
     private var animatePage = false
+    private val tabScrollY = IntArray(4)
+    private val noteFolderScrollY = HashMap<String, Int>()
+    private var lastRenderedNoteFolderKey: String = "__ROOT__"
+
+    override fun onDestroy() {
+        bgExecutor.shutdownNow()
+        super.onDestroy()
+    }
 
     override fun onResume() {
         super.onResume()
@@ -202,6 +212,12 @@ class MainActivity : Activity() {
             tabLabels[j].setTextColor(if (sel) col else C.MUTED)
             tabLabels[j].setTypeface(null, if (sel) Typeface.BOLD else Typeface.NORMAL)
         }
+        val curSv = if (content.childCount > 0) content.getChildAt(0) as? ScrollView else null
+        if (curSv != null && prev in 0..3) {
+            tabScrollY[prev] = curSv.scrollY
+            if (prev == 2) noteFolderScrollY[lastRenderedNoteFolderKey] = curSv.scrollY
+        }
+
         animatePage = animate
         content.removeAllViews()
         val v = when (i) {
@@ -211,6 +227,16 @@ class MainActivity : Activity() {
             else -> settingsScreen()
         }
         content.addView(v)
+
+        val targetY = if (i == 2) {
+            val fKey = currentNoteFolderId ?: "__ROOT__"
+            lastRenderedNoteFolderKey = fKey
+            noteFolderScrollY[fKey] ?: 0
+        } else {
+            tabScrollY[i]
+        }
+        if (targetY > 0) v.restoreScrollInstant(targetY)
+
         if (animate && prev >= 0 && prev != i) {
             val dir = if (i > prev) 1 else -1
             v.translationX = (dir * dp(44)).toFloat()
@@ -924,19 +950,24 @@ class MainActivity : Activity() {
             subtitle = tr("Все клавиатуры, настройки, шрифты, словари T9 и заметки"),
             items = listOf(
                 SheetItem("↗", C.BLUE, tr("Поделиться резервной копией (.kmbak)"), tr("Отправить в Telegram, мессенджер или облако")) {
-                    val f = store.exportAllToCache()
-                    if (f == null) {
-                        toast(tr("Не удалось подготовить резервную копию"))
-                    } else {
-                        val uri = ExportProvider.uriFor(f.name)
-                        val share = Intent(Intent.ACTION_SEND).apply {
-                            type = "application/octet-stream"
-                            putExtra(Intent.EXTRA_STREAM, uri)
-                            putExtra(Intent.EXTRA_SUBJECT, f.name)
-                            clipData = ClipData.newRawUri(f.name, uri)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    bgExecutor.execute {
+                        val f = store.exportAllToCache()
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            if (f == null) {
+                                toast(tr("Не удалось подготовить резервную копию"))
+                            } else {
+                                val uri = ExportProvider.uriFor(f.name)
+                                val share = Intent(Intent.ACTION_SEND).apply {
+                                    type = "application/octet-stream"
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    putExtra(Intent.EXTRA_SUBJECT, f.name)
+                                    clipData = ClipData.newRawUri(f.name, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                startActivity(Intent.createChooser(share, tr("Поделиться резервной копией Key Maker")))
+                            }
                         }
-                        startActivity(Intent.createChooser(share, tr("Поделиться резервной копией Key Maker")))
                     }
                 },
                 SheetItem("💾", C.GREEN, tr("Сохранить в файлы (.kmbak)"), tr("Выбрать папку на устройстве")) {
@@ -960,63 +991,69 @@ class MainActivity : Activity() {
     }
 
     private fun importBackupFromUri(uri: Uri, allowKeyboardFallback: Boolean = false) {
-        val preview = store.inspectBackup(uri)
-        if (preview == null) {
-            if (allowKeyboardFallback) {
-                importSingleKeyboardFromUri(uri)
-            } else {
-                toast(tr("Не удалось открыть резервную копию. Выберите файл .kmbak."))
+        bgExecutor.execute {
+            val preview = store.inspectBackup(uri)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (preview == null) {
+                    if (allowKeyboardFallback) {
+                        importSingleKeyboardFromUri(uri)
+                    } else {
+                        toast(tr("Не удалось открыть резервную копию. Выберите файл .kmbak."))
+                    }
+                    return@runOnUiThread
+                }
+                val details = buildString {
+                    append(tr("В файле найдено:")).append("\n")
+                    append("• ").append(tr("Клавиатур: {0}", preview.keyboardsCount)).append("\n")
+                    append("• ").append(tr("Шрифтов: {0}", preview.fontsCount)).append("\n")
+                    append("• ").append(tr("Словарей T9: {0}", preview.customDictsCount))
+                    if (preview.learnedWordsCount > 0) append(" (").append(tr("выучено слов: {0}", preview.learnedWordsCount)).append(")")
+                    append("\n• ").append(tr("Заметок: {0}", preview.notesCount))
+                    append("\n• ").append(tr("Все общие настройки, функц. кнопки и настройки T9"))
+                }
+                showMessageSheet(
+                    title = tr("Импорт всех данных"),
+                    message = details,
+                    actions = listOf(
+                        SheetAction(tr("Заменить всё"), C.BLUE) { applyBackupImport(uri, replaceExisting = true) },
+                        SheetAction(tr("Добавить к текущим"), C.PURPLE, soft = true) { applyBackupImport(uri, replaceExisting = false) },
+                        SheetAction(tr("Отмена"), outline = true)
+                    )
+                )
             }
-            return
         }
-        val details = buildString {
-            append(tr("В файле найдено:")).append("\n")
-            append("• ").append(tr("Клавиатур: {0}", preview.keyboardsCount)).append("\n")
-            append("• ").append(tr("Шрифтов: {0}", preview.fontsCount)).append("\n")
-            append("• ").append(tr("Словарей T9: {0}", preview.customDictsCount))
-            if (preview.learnedWordsCount > 0) append(" (").append(tr("выучено слов: {0}", preview.learnedWordsCount)).append(")")
-            append("\n• ").append(tr("Заметок: {0}", preview.notesCount))
-            append("\n• ").append(tr("Все общие настройки, функц. кнопки и настройки T9"))
-        }
-        showMessageSheet(
-            title = tr("Импорт всех данных"),
-            message = details,
-            actions = listOf(
-                SheetAction(tr("Заменить всё"), C.BLUE) { applyBackupImport(uri, replaceExisting = true) },
-                SheetAction(tr("Добавить к текущим"), C.PURPLE, soft = true) { applyBackupImport(uri, replaceExisting = false) },
-                SheetAction(tr("Отмена"), outline = true)
-            )
-        )
     }
 
     private fun applyBackupImport(uri: Uri, replaceExisting: Boolean) {
-        val res = store.importBackup(uri, replaceExisting)
-        if (res == null) {
-            toast(tr("Не удалось восстановить резервную копию"))
-            return
+        bgExecutor.execute {
+            val res = store.importBackup(uri, replaceExisting)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (res == null) {
+                    toast(tr("Не удалось восстановить резервную копию"))
+                    return@runOnUiThread
+                }
+                show(0)
+                val title = if (res.replaced) tr("Резервная копия восстановлена") else tr("Данные добавлены")
+                val msg = buildString {
+                    append(tr("Клавиатур: {0}", res.keyboardsCount)).append("\n")
+                    append(tr("Шрифтов: {0}", res.fontsCount)).append("\n")
+                    append(tr("Словарей T9: {0}", res.dictsCount)).append("\n")
+                    append(tr("Заметок: {0}", res.notesCount)).append("\n")
+                    append(tr("Все общие настройки и функциональные кнопки применены."))
+                }
+                showMessageSheet(
+                    title = title,
+                    message = msg,
+                    actions = listOf(SheetAction(tr("Готово"), C.BLUE))
+                )
+            }
         }
-        show(0)
-        val title = if (res.replaced) tr("Резервная копия восстановлена") else tr("Данные добавлены")
-        val msg = buildString {
-            append(tr("Клавиатур: {0}", res.keyboardsCount)).append("\n")
-            append(tr("Шрифтов: {0}", res.fontsCount)).append("\n")
-            append(tr("Словарей T9: {0}", res.dictsCount)).append("\n")
-            append(tr("Заметок: {0}", res.notesCount)).append("\n")
-            append(tr("Все общие настройки и функциональные кнопки применены."))
-        }
-        showMessageSheet(
-            title = title,
-            message = msg,
-            actions = listOf(SheetAction(tr("Готово"), C.BLUE))
-        )
     }
 
     private fun importKeyboardFromUri(uri: Uri) {
-        if (store.inspectBackup(uri) != null) {
-            importBackupFromUri(uri, allowKeyboardFallback = false)
-            return
-        }
-        importSingleKeyboardFromUri(uri)
+        importBackupFromUri(uri, allowKeyboardFallback = true)
     }
 
     private fun importSingleKeyboardFromUri(uri: Uri) {
@@ -1138,11 +1175,16 @@ class MainActivity : Activity() {
                 }
             }
             4 -> {
-                val ok = store.exportAllToUri(uri)
-                if (ok) {
-                    toast(tr("Резервная копия всех клавиатур и настроек сохранена"))
-                } else {
-                    toast(tr("Не удалось сохранить резервную копию"))
+                bgExecutor.execute {
+                    val ok = store.exportAllToUri(uri)
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (ok) {
+                            toast(tr("Резервная копия всех клавиатур и настроек сохранена"))
+                        } else {
+                            toast(tr("Не удалось сохранить резервную копию"))
+                        }
+                    }
                 }
             }
             5 -> importBackupFromUri(uri, allowKeyboardFallback = true)
@@ -1270,10 +1312,7 @@ class MainActivity : Activity() {
 
             // Top action buttons: Create Note, Create Folder/Subfolder, Global Note Style
             val newBtn = button(tr("＋  Заметка"), C.BLUE) {
-                val i = Intent(this@MainActivity, NoteEditorActivity::class.java)
-                    .putExtra("id", UUID.randomUUID().toString())
-                if (activeFolder != null) i.putExtra("folderId", activeFolder.id)
-                startActivity(i)
+                createNewNoteFlow(activeFolder?.id)
             }
             val folderBtn = softButton(tr("📁 ＋ Папка"), C.AMBER) {
                 openFolderEditDialog(null, parentId = activeFolder?.id)
@@ -1370,11 +1409,22 @@ class MainActivity : Activity() {
                     c.addView(locTv, lp(top = 2))
                 }
 
+                val tags = mutableListOf<String>()
+                if (n.pagedMode) tags.add("📄 " + tr("Страницы"))
+                if (n.docJson.contains("\"k\":\"tbl\"")) tags.add("⊞ " + tr("Таблица"))
+                if (n.docJson.contains("\"k\":\"img\"")) tags.add("🖼 " + tr("Фото"))
+                if (tags.isNotEmpty()) {
+                    val tagTv = label(tags.joinToString(" · "), 11f, withAlpha(st.fg, 60), true)
+                    c.addView(tagTv, lp(top = 2))
+                }
+
                 val prev = label("", 17f, st.fg)
                 if (searchTokens.isNotEmpty()) {
                     prev.text = buildSearchSnippet(n.text, searchTokens)
                 } else {
-                    prev.text = RichText.fromJson(n.text, n.spans)
+                    val sp = RichText.fromJson(n.text, n.spans, n.lineSpacing) { store.typeface(it) }
+                    RichText.refreshTaskSpans(sp, C.PURPLE, st.fg)
+                    prev.text = sp
                 }
                 prev.maxLines = 2
                 prev.ellipsize = TextUtils.TruncateAt.END
@@ -1568,6 +1618,32 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun createNewNoteFlow(folderId: String?) {
+        fun launch(paged: Boolean) {
+            val i = Intent(this, NoteEditorActivity::class.java)
+                .putExtra("id", UUID.randomUUID().toString())
+                .putExtra("pagedMode", paged)
+            if (folderId != null) i.putExtra("folderId", folderId)
+            startActivity(i)
+        }
+        when (store.globalNoteStyle().defaultLayoutMode) {
+            0 -> launch(false)
+            1 -> launch(true)
+            else -> showMenuSheet(
+                title = tr("Новая заметка"),
+                subtitle = tr("Выберите формат заметки"),
+                items = listOf(
+                    SheetItem("📜", C.BLUE, tr("Сплошной лист"), tr("Одно большое бесконечное пространство для записей")) {
+                        launch(false)
+                    },
+                    SheetItem("📄", C.PURPLE, tr("По страницам"), tr("Разделена на отдельные страницы, удобно для PDF и печати")) {
+                        launch(true)
+                    }
+                )
+            )
+        }
+    }
+
     private fun openNoteMenu(n: Note) {
         val curFolderName = store.noteFolder(n.folderId)?.name
         showMenuSheet(
@@ -1576,6 +1652,11 @@ class MainActivity : Activity() {
             items = listOf(
                 SheetItem("✎", C.BLUE, tr("Открыть заметку"), tr("Перейти к редактированию")) {
                     startActivity(Intent(this, NoteEditorActivity::class.java).putExtra("id", n.id))
+                },
+                SheetItem("⧉", C.PURPLE, tr("Дублировать заметку"), tr("Создать вторую такую же заметку в этой же папке")) {
+                    store.duplicateNote(n)
+                    toast(tr("Создана копия заметки"))
+                    show(2)
                 },
                 SheetItem("📁", C.AMBER, tr("Переместить в папку…"), tr("Выбрать папку или создать новую")) {
                     pickFolderForNote(n)
@@ -2041,6 +2122,10 @@ class MainActivity : Activity() {
         sizeLabel.gravity = Gravity.CENTER
         val fontBtn = button("") {}
         val presetRow = LinearLayout(this)
+        val layoutHost = LinearLayout(this)
+        layoutHost.orientation = LinearLayout.VERTICAL
+        val spacingHost = LinearLayout(this)
+        spacingHost.orientation = LinearLayout.VERTICAL
 
         var refreshUi: () -> Unit = {}
 
@@ -2072,6 +2157,35 @@ class MainActivity : Activity() {
             sizeLabel.text = tr("{0} пт", st.size.toInt())
             fontBtn.text = tr("Шрифт по умолчанию: {0}", st.font ?: tr("системный"))
 
+            spacingHost.removeAllViews()
+            val spOpts = floatArrayOf(1.0f, 1.15f, 1.3f, 1.5f, 1.75f, 2.0f)
+            val spIdx = spOpts.indices.minByOrNull { kotlin.math.abs(spOpts[it] - st.lineSpacing) } ?: 1
+            spacingHost.addView(
+                segmentedControl(
+                    listOf("1×", "1.15×", "1.3×", "1.5×", "1.75×", "2×"),
+                    spIdx,
+                    C.PURPLE
+                ) { idx ->
+                    st.lineSpacing = spOpts[idx]
+                    saveStyle()
+                },
+                lp()
+            )
+
+            layoutHost.removeAllViews()
+            layoutHost.addView(
+                segmentedControl(
+                    listOf(tr("Сплошной"), tr("Страницы"), tr("Спрашивать")),
+                    st.defaultLayoutMode.coerceIn(0, 2),
+                    C.PURPLE
+                ) { idx ->
+                    st.defaultLayoutMode = idx
+                    saveStyle()
+                },
+                lp()
+            )
+
+            val savedPresetX = (presetRow.parent as? HorizontalScrollView)?.scrollX ?: 0
             presetRow.removeAllViews()
             for ((name, colors) in NoteStyle.presets()) {
                 val (pBg, pFg) = colors
@@ -2091,6 +2205,7 @@ class MainActivity : Activity() {
                 }
                 presetRow.addView(chip, lp(WRAP, WRAP, 0f, 3))
             }
+            (presetRow.parent as? HorizontalScrollView)?.restoreScrollInstant(savedPresetX)
         }
 
         col.addView(label(tr("Готовые цвета листа"), 13f, C.PURPLE, true), lp(top = 10))
@@ -2157,6 +2272,12 @@ class MainActivity : Activity() {
             showMenuSheet(tr("Шрифт заметок по умолчанию"), null, fItems)
         }
         col.addView(fontBtn, lp(top = 10))
+
+        col.addView(label(tr("Межстрочный интервал по умолчанию"), 13f, C.PURPLE, true), lp(top = 12))
+        col.addView(spacingHost, lp(top = 4))
+
+        col.addView(label(tr("Формат новых заметок по умолчанию"), 13f, C.PURPLE, true), lp(top = 12))
+        col.addView(layoutHost, lp(top = 4))
 
         var dlg: Dialog? = null
         if (existingNotes.isNotEmpty()) {

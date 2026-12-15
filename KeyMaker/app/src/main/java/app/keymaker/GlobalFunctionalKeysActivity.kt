@@ -19,6 +19,7 @@ class GlobalFunctionalKeysActivity : Activity() {
     private lateinit var th: Theme
     private lateinit var previewBox: FrameLayout
     private lateinit var controls: LinearLayout
+    private lateinit var controlsScroll: ScrollView
     private lateinit var subtitleTv: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -63,9 +64,9 @@ class GlobalFunctionalKeysActivity : Activity() {
         controls = LinearLayout(this)
         controls.orientation = LinearLayout.VERTICAL
         controls.setPadding(0, dp(10), 0, dp(20))
-        val sv = ScrollView(this)
-        sv.addView(controls)
-        root.addView(sv, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        controlsScroll = ScrollView(this)
+        controlsScroll.addView(controls)
+        root.addView(controlsScroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
         setContentView(root)
         renderAll()
@@ -185,6 +186,7 @@ class GlobalFunctionalKeysActivity : Activity() {
             tr("Автоматически применяются к {0} из {1} клавиатур", syncedCount, allKbs.size)
         }
 
+        val savedY = if (::controlsScroll.isInitialized) controlsScroll.scrollY else 0
         renderPreview()
         controls.removeAllViews()
 
@@ -211,6 +213,7 @@ class GlobalFunctionalKeysActivity : Activity() {
             lp(top = 10)
         )
 
+        if (::controlsScroll.isInitialized && savedY > 0) controlsScroll.restoreScrollInstant(savedY)
         if (allKbs.isNotEmpty()) {
             controls.addView(sectionHeader(tr("Синхронизация")), lp(top = 14))
             controls.addView(settingsGroup {
@@ -258,10 +261,11 @@ class GlobalFunctionalKeysActivity : Activity() {
             title = if (attachLeft) tr("Новая кнопка возле ⇧ (слева)") else tr("Новая кнопка возле ⌫ (справа)"),
             key = draft,
             allowMove = false,
-            allowAddRight = false,
+            allowAddSide = false,
             allowDelete = false,
             maxWeight = 3.0f,
             onMove = {},
+            onAddLeft = {},
             onAddRight = {},
             onDelete = {},
             onSaved = {
@@ -280,10 +284,11 @@ class GlobalFunctionalKeysActivity : Activity() {
             title = tr("Новая кнопка в нижнем ряду"),
             key = draft,
             allowMove = false,
-            allowAddRight = false,
+            allowAddSide = false,
             allowDelete = false,
             maxWeight = 8.0f,
             onMove = {},
+            onAddLeft = {},
             onAddRight = {},
             onDelete = {},
             onSaved = {
@@ -304,7 +309,7 @@ class GlobalFunctionalKeysActivity : Activity() {
             title = tr("Функциональная кнопка (слева)"),
             key = target,
             allowMove = cfg.leftEdgeKeys.size > 1,
-            allowAddRight = true,
+            allowAddSide = true,
             allowDelete = true,
             maxWeight = 3.0f,
             onMove = { delta ->
@@ -316,6 +321,12 @@ class GlobalFunctionalKeysActivity : Activity() {
                     saveAndAutoSync()
                     renderAll()
                 }
+            },
+            onAddLeft = {
+                cfg.leftEdgeKeys.add(idx, Key("{EMOJI}", "", mutableListOf(), 1.0f, -1))
+                saveAndAutoSync()
+                renderAll()
+                editLeftEdgeKey(idx)
             },
             onAddRight = {
                 cfg.leftEdgeKeys.add(idx + 1, Key("{EMOJI}", "", mutableListOf(), 1.0f, -1))
@@ -343,7 +354,7 @@ class GlobalFunctionalKeysActivity : Activity() {
             title = tr("Функциональная кнопка (справа)"),
             key = target,
             allowMove = cfg.rightEdgeKeys.size > 1,
-            allowAddRight = true,
+            allowAddSide = true,
             allowDelete = true,
             maxWeight = 3.0f,
             onMove = { delta ->
@@ -356,11 +367,17 @@ class GlobalFunctionalKeysActivity : Activity() {
                     renderAll()
                 }
             },
-            onAddRight = {
+            onAddLeft = {
                 cfg.rightEdgeKeys.add(idx, Key("{EMOJI}", "", mutableListOf(), 1.0f, -1))
                 saveAndAutoSync()
                 renderAll()
                 editRightEdgeKey(idx)
+            },
+            onAddRight = {
+                cfg.rightEdgeKeys.add(idx + 1, Key("{EMOJI}", "", mutableListOf(), 1.0f, -1))
+                saveAndAutoSync()
+                renderAll()
+                editRightEdgeKey(idx + 1)
             },
             onDelete = {
                 cfg.rightEdgeKeys.removeAt(idx)
@@ -382,7 +399,7 @@ class GlobalFunctionalKeysActivity : Activity() {
             title = tr("Нижняя кнопка: {0}", Keyboard.caption(target.lower)),
             key = target,
             allowMove = cfg.bottomRow.size > 1,
-            allowAddRight = true,
+            allowAddSide = true,
             allowDelete = cfg.bottomRow.size > 1,
             maxWeight = 8.0f,
             onMove = { delta ->
@@ -394,6 +411,12 @@ class GlobalFunctionalKeysActivity : Activity() {
                     saveAndAutoSync()
                     renderAll()
                 }
+            },
+            onAddLeft = {
+                cfg.bottomRow.add(idx, Key("{EMOJI}", "", mutableListOf(), 1.0f, -1))
+                saveAndAutoSync()
+                renderAll()
+                editBottomKey(idx)
             },
             onAddRight = {
                 cfg.bottomRow.add(idx + 1, Key("{EMOJI}", "", mutableListOf(), 1.0f, -1))
@@ -420,10 +443,11 @@ class GlobalFunctionalKeysActivity : Activity() {
         title: String,
         key: Key,
         allowMove: Boolean,
-        allowAddRight: Boolean,
+        allowAddSide: Boolean,
         allowDelete: Boolean,
         maxWeight: Float,
         onMove: (Int) -> Unit,
+        onAddLeft: () -> Unit,
         onAddRight: () -> Unit,
         onDelete: () -> Unit,
         onSaved: () -> Unit
@@ -495,6 +519,8 @@ class GlobalFunctionalKeysActivity : Activity() {
         holdBox.orientation = LinearLayout.VERTICAL
         col.addView(holdBox, lp(top = 4))
 
+        holdBox.clipChildren = false
+        holdBox.clipToPadding = false
         var renderHold: () -> Unit = {}
         renderHold = {
             holdBox.removeAllViews()
@@ -502,24 +528,19 @@ class GlobalFunctionalKeysActivity : Activity() {
             if (holdItems.isEmpty()) {
                 holdBox.addView(label(tr("Можно добавить символы или {EMOJI} при зажатии."), 11f, C.MUTED))
             } else {
-                var row: LinearLayout? = null
-                var cnt = 0
-                for (i in holdItems.indices) {
-                    if (row == null || cnt >= 4) {
-                        row = LinearLayout(this)
-                        row.orientation = LinearLayout.HORIZONTAL
-                        holdBox.addView(row, lp(top = 4))
-                        cnt = 0
-                    }
-                    val chip = button(Keyboard.caption(holdItems[i]) + " ✕", C.SURFACE2) {
-                        holdItems.removeAt(i)
-                        renderHold()
-                    }
-                    chip.textSize = 14f
-                    chip.setPadding(dp(10), dp(6), dp(10), dp(6))
-                    row.addView(chip, lp(WRAP, WRAP, 0f, 3))
-                    cnt++
-                }
+                val chipsView = DraggableHoldChipsView(this)
+                chipsView.setItems(
+                    items = holdItems,
+                    tf = null,
+                    highlightFirst = true,
+                    onTapEdit = null,
+                    onChanged = { renderHold() }
+                )
+                holdBox.addView(chipsView, lp())
+                holdBox.addView(
+                    label(tr("В рамке — основной символ над пальцем. Перетащите символ, чтобы изменить порядок, или нажмите для правки."), 11f, C.MUTED),
+                    lp(top = 4)
+                )
             }
         }
         renderHold()
@@ -561,31 +582,34 @@ class GlobalFunctionalKeysActivity : Activity() {
             key.radius = rad[0]
         }
 
-        if (allowMove || allowAddRight) {
+        if (allowMove) {
             col.addView(label(tr("Позиция в ряду:"), 13f, C.MUTED), lp(top = 10))
-            val actionBtns = mutableListOf<TextView>()
-            if (allowMove) {
-                actionBtns.add(button(tr("◀ Влево")) { applyFields(); dlg?.dismiss(); onMove(-1) })
-                actionBtns.add(button(tr("▶ Вправо")) { applyFields(); dlg?.dismiss(); onMove(1) })
-            }
-            if (allowAddRight) {
-                actionBtns.add(button(tr("＋ рядом"), C.BLUE) { applyFields(); dlg?.dismiss(); onAddRight() })
-            }
-            col.addView(btnRow(*actionBtns.toTypedArray()), lp(top = 4))
+            col.addView(
+                btnRow(
+                    button(tr("◀ Влево")) { applyFields(); dlg?.dismiss(); onMove(-1) },
+                    button(tr("▶ Вправо")) { applyFields(); dlg?.dismiss(); onMove(1) }
+                ),
+                lp(top = 4)
+            )
+        }
+        if (allowAddSide) {
+            col.addView(
+                btnRow(
+                    softButton(tr("＋ Слева"), C.PURPLE) { applyFields(); dlg?.dismiss(); onAddLeft() },
+                    softButton(tr("＋ Справа"), C.PURPLE) { applyFields(); dlg?.dismiss(); onAddRight() }
+                ),
+                lp(top = 6)
+            )
         }
 
-        col.addView(label(tr("Выбрать функциональную кнопку:"), 13f, C.MUTED), lp(top = 10))
-        val sp = Keyboard.SPECIALS
-        var i = 0
-        while (i < sp.size) {
-            val a = sp[i]
-            val b = if (i + 1 < sp.size) sp[i + 1] else null
-            val r = LinearLayout(this)
-            r.addView(button(Keyboard.fullName(a)) { lowerEt.setText(a) }, lp(0, WRAP, 1f, 2))
-            if (b != null) r.addView(button(Keyboard.fullName(b)) { lowerEt.setText(b) }, lp(0, WRAP, 1f, 2))
-            col.addView(r, lp())
-            i += 2
-        }
+        col.addView(
+            softButton(tr("⚙  Назначить функциональную клавишу"), C.AMBER) {
+                showFunctionalKeyPicker(lowerEt.text.toString().trim()) { code ->
+                    lowerEt.setText(code)
+                }
+            },
+            lp(top = 12)
+        )
 
         col.setPadding(0, dp(2), 0, dp(4))
         val actions = mutableListOf<SheetAction>()

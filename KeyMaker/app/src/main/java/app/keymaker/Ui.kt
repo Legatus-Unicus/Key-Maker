@@ -20,12 +20,16 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
@@ -34,10 +38,13 @@ import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import kotlin.math.abs
+import kotlin.math.hypot
 
 object C {
     var dark = true
@@ -328,17 +335,18 @@ fun Context.segmentedControl(
     track.setPadding(dp(3), dp(3), dp(3), dp(3))
     track.background = roundedStroke(C.SURFACE2, C.BORDER, 13, 1)
 
+    val compact = items.size >= 4
     items.forEachIndexed { idx, title ->
         val sel = idx == selectedIdx
         val seg = TextView(this)
         seg.text = title
-        seg.textSize = 12.5f
+        seg.textSize = if (compact) 11.5f else 12.5f
         seg.gravity = Gravity.CENTER
         seg.maxLines = 1
         seg.ellipsize = TextUtils.TruncateAt.END
         seg.setTypeface(seg.typeface, if (sel) Typeface.BOLD else Typeface.NORMAL)
         seg.setTextColor(if (sel) contrast(accentColor) else C.MUTED)
-        seg.setPadding(dp(6), dp(8), dp(6), dp(8))
+        seg.setPadding(dp(if (compact) 3 else 6), dp(8), dp(if (compact) 3 else 6), dp(8))
         seg.background = if (sel) rounded(accentColor, 10) else null
         seg.isClickable = true
         seg.setOnClickListener { onSelect(idx) }
@@ -463,6 +471,48 @@ class SheetAction(
     val onClick: (Dialog) -> Unit = {}
 )
 
+
+fun ScrollView.restoreScrollInstant(targetY: Int) {
+    if (targetY <= 0) return
+    viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+        override fun onPreDraw(): Boolean {
+            if (viewTreeObserver.isAlive) viewTreeObserver.removeOnPreDrawListener(this)
+            val maxY = if (childCount > 0) (getChildAt(0).height - height).coerceAtLeast(0) else targetY
+            scrollTo(0, targetY.coerceIn(0, maxY))
+            return true
+        }
+    })
+}
+
+fun HorizontalScrollView.restoreScrollInstant(targetX: Int) {
+    if (targetX <= 0) return
+    viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+        override fun onPreDraw(): Boolean {
+            if (viewTreeObserver.isAlive) viewTreeObserver.removeOnPreDrawListener(this)
+            val maxX = if (childCount > 0) (getChildAt(0).width - width).coerceAtLeast(0) else targetX
+            scrollTo(targetX.coerceIn(0, maxX), 0)
+            return true
+        }
+    })
+}
+
+fun View.preserveParentScroll(block: () -> Unit) {
+    var p = parent
+    var sv: ScrollView? = null
+    while (p is View) {
+        if (p is ScrollView) {
+            sv = p
+            break
+        }
+        p = (p as View).parent
+    }
+    val savedY = sv?.scrollY ?: 0
+    block()
+    if (sv != null && savedY > 0) {
+        sv.restoreScrollInstant(savedY)
+    }
+}
+
 private class MaxHeightScrollView(ctx: Context, private val maxH: Int) : ScrollView(ctx) {
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val hSpec = MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
@@ -477,7 +527,8 @@ fun Context.showBottomSheet(
     actions: List<SheetAction> = emptyList(),
     scrollableBody: Boolean = false,
     showKeyboard: Boolean = false,
-    onDismiss: (() -> Unit)? = null
+    onDismiss: (() -> Unit)? = null,
+    extraFooter: View? = null
 ): Dialog {
     val dialog = Dialog(this)
     dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -522,6 +573,10 @@ fun Context.showBottomSheet(
             bodyView
         }
         sheet.addView(bodyContainer, lp(top = if (!title.isNullOrEmpty() || !subtitle.isNullOrEmpty()) 12 else 2))
+    }
+
+    if (extraFooter != null) {
+        sheet.addView(extraFooter, lp(top = 10))
     }
 
     if (actions.isNotEmpty()) {
@@ -1201,6 +1256,458 @@ fun Context.pickColor(title: String, initial: Int, cb: (Int) -> Unit) {
     )
 }
 
+
+
+class DraggableHoldChipsView(ctx: Context) : ViewGroup(ctx) {
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val hGap = ctx.dp(6)
+    private val vGap = ctx.dp(6)
+    private val dragSlop = ctx.dp(7).toFloat()
+
+    private var boundItems: MutableList<String> = mutableListOf()
+    private val chipViews = ArrayList<LinearLayout>()
+    private var highlightFirst = true
+    private var onTapEditCb: ((Int) -> Unit)? = null
+    private var onChangedCb: (() -> Unit)? = null
+
+    private var dragging = false
+    private var settling = false
+    private var dragChip: LinearLayout? = null
+    private var startSlot = 0
+    private var targetSlot = 0
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var lastRawX = 0f
+    private var lastRawY = 0f
+    private var pendingLongLift: Runnable? = null
+
+    private val baseLeft = HashMap<LinearLayout, Float>()
+    private val baseTop = HashMap<LinearLayout, Float>()
+    private val chipW = HashMap<LinearLayout, Int>()
+    private val chipH = HashMap<LinearLayout, Int>()
+
+    init {
+        clipChildren = false
+        clipToPadding = false
+        setPadding(ctx.dp(2), ctx.dp(4), ctx.dp(2), ctx.dp(4))
+    }
+
+    private fun normalChipBg(isPrimary: Boolean): GradientDrawable {
+        val bg = context.rounded(C.SURFACE2, 10)
+        if (isPrimary && highlightFirst) {
+            bg.setStroke(context.dp(2), C.PURPLE)
+        } else {
+            bg.setStroke(context.dp(1), C.BORDER)
+        }
+        return bg
+    }
+
+    private fun activeDragChipBg(): GradientDrawable =
+        context.roundedStroke(C.SURFACE2, C.BLUE, 10, 2)
+
+    private fun refreshPrimaryBorders(primaryView: LinearLayout?) {
+        for (v in chipViews) {
+            if (v === dragChip && dragging) continue
+            v.background = normalChipBg(v === primaryView)
+        }
+    }
+
+    fun setItems(
+        items: MutableList<String>,
+        tf: Typeface?,
+        highlightFirst: Boolean,
+        onTapEdit: ((Int) -> Unit)?,
+        onChanged: () -> Unit
+    ) {
+        cancelPending()
+        dragging = false
+        settling = false
+        dragChip = null
+        boundItems = items
+        this.highlightFirst = highlightFirst
+        onTapEditCb = onTapEdit
+        onChangedCb = onChanged
+
+        removeAllViews()
+        chipViews.clear()
+
+        for (idx in items.indices) {
+            val item = items[idx]
+            val cap = Keyboard.caption(item)
+
+            val chip = LinearLayout(context)
+            chip.orientation = LinearLayout.HORIZONTAL
+            chip.gravity = Gravity.CENTER_VERTICAL
+            chip.background = normalChipBg(idx == 0)
+            chip.elevation = context.dp(1).toFloat()
+
+            val tv = TextView(context)
+            tv.text = cap
+            tv.textSize = 18f
+            tv.setTextColor(C.TEXT)
+            tv.gravity = Gravity.CENTER
+            tv.maxLines = 1
+            tv.ellipsize = TextUtils.TruncateAt.END
+            tv.minWidth = context.dp(28)
+            tv.maxWidth = context.dp(130)
+            tv.setPadding(context.dp(10), context.dp(6), context.dp(4), context.dp(6))
+            if (!Keyboard.isSpecial(item) && tf != null) tv.typeface = tf
+
+            val del = TextView(context)
+            del.text = "✕"
+            del.textSize = 12f
+            del.setTextColor(C.MUTED)
+            del.gravity = Gravity.CENTER
+            del.setPadding(context.dp(4), context.dp(6), context.dp(8), context.dp(6))
+            del.setOnClickListener {
+                if (dragging || settling) return@setOnClickListener
+                val curIdx = chipViews.indexOf(chip)
+                if (curIdx in boundItems.indices) {
+                    boundItems.removeAt(curIdx)
+                    onChangedCb?.invoke()
+                }
+            }
+
+            chip.addView(tv, LinearLayout.LayoutParams(WRAP, WRAP))
+            chip.addView(del, LinearLayout.LayoutParams(WRAP, WRAP))
+            attachDrag(tv, chip)
+
+            chipViews.add(chip)
+            addView(chip, LayoutParams(WRAP, WRAP))
+        }
+        requestLayout()
+    }
+
+    private fun cancelPending() {
+        pendingLongLift?.let { uiHandler.removeCallbacks(it) }
+        pendingLongLift = null
+    }
+
+    override fun onDetachedFromWindow() {
+        cancelPending()
+        super.onDetachedFromWindow()
+    }
+
+    private fun computeFlowLayout(order: List<LinearLayout>, availWidth: Int): LinkedHashMap<LinearLayout, Pair<Float, Float>> {
+        val maxW = maxOf(1, availWidth)
+        val res = LinkedHashMap<LinearLayout, Pair<Float, Float>>(order.size)
+        var x = paddingLeft
+        var y = paddingTop
+        var rowH = 0
+        for (v in order) {
+            val w = chipW[v] ?: v.measuredWidth
+            val h = chipH[v] ?: v.measuredHeight
+            if (x > paddingLeft && x + w > paddingLeft + maxW) {
+                x = paddingLeft
+                y += rowH + vGap
+                rowH = 0
+            }
+            res[v] = x.toFloat() to y.toFloat()
+            x += w + hGap
+            if (h > rowH) rowH = h
+        }
+        return res
+    }
+
+    private fun virtualOrder(forTarget: Int): ArrayList<LinearLayout> {
+        val dc = dragChip ?: return ArrayList(chipViews)
+        val virt = ArrayList<LinearLayout>(chipViews.size)
+        for (v in chipViews) if (v !== dc) virt.add(v)
+        val safeTarget = forTarget.coerceIn(0, virt.size)
+        virt.add(safeTarget, dc)
+        return virt
+    }
+
+    private fun beginDrag(chip: LinearLayout) {
+        if (dragging || settling || chipViews.size <= 1) return
+        val idx = chipViews.indexOf(chip)
+        if (idx < 0) return
+
+        cancelPending()
+        dragging = true
+        dragChip = chip
+        startSlot = idx
+        targetSlot = idx
+
+        baseLeft.clear()
+        baseTop.clear()
+        chipW.clear()
+        chipH.clear()
+        for (v in chipViews) {
+            v.animate().cancel()
+            v.translationX = 0f
+            v.translationY = 0f
+            baseLeft[v] = v.left.toFloat()
+            baseTop[v] = v.top.toFloat()
+            chipW[v] = v.width
+            chipH[v] = v.height
+        }
+
+        parent?.requestDisallowInterceptTouchEvent(true)
+        chip.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        chip.translationZ = context.dp(14).toFloat()
+        chip.elevation = context.dp(10).toFloat()
+        chip.background = activeDragChipBg()
+        chip.animate()
+            .scaleX(1.12f)
+            .scaleY(1.12f)
+            .alpha(0.95f)
+            .setDuration(110L)
+            .start()
+        updateDrag()
+    }
+
+    private fun updateDrag() {
+        val dc = dragChip ?: return
+        val dx = lastRawX - downRawX
+        val dy = lastRawY - downRawY
+
+        val bL = baseLeft[dc] ?: dc.left.toFloat()
+        val bT = baseTop[dc] ?: dc.top.toFloat()
+        val dcW = (chipW[dc] ?: dc.width).toFloat()
+        val dcH = (chipH[dc] ?: dc.height).toFloat()
+        val pad = context.dp(20).toFloat()
+
+        val clampedX = dx.coerceIn(-pad - bL, (width + pad) - (bL + dcW))
+        val clampedY = dy.coerceIn(-pad - bT, (height + pad) - (bT + dcH))
+        dc.translationX = clampedX
+        dc.translationY = clampedY
+
+        val fingerCx = bL + dcW / 2f + clampedX
+        val fingerCy = bT + dcH / 2f + clampedY
+        val availW = width - paddingLeft - paddingRight
+
+        var bestSlot = targetSlot
+        var bestDist = Float.MAX_VALUE
+        var curSlotDist = Float.MAX_VALUE
+
+        for (cand in chipViews.indices) {
+            val posMap = computeFlowLayout(virtualOrder(cand), availW)
+            val p = posMap[dc] ?: continue
+            val destCx = p.first + dcW / 2f
+            val destCy = p.second + dcH / 2f
+            val dist = hypot((fingerCx - destCx).toDouble(), (fingerCy - destCy).toDouble()).toFloat()
+            if (cand == targetSlot) curSlotDist = dist
+            if (dist < bestDist) {
+                bestDist = dist
+                bestSlot = cand
+            }
+        }
+
+        // Small hysteresis prevents flicker when hovering right on the boundary between two chips
+        val hyst = context.dp(5).toFloat()
+        if (bestSlot != targetSlot && bestDist + hyst < curSlotDist) {
+            targetSlot = bestSlot
+            val virt = virtualOrder(targetSlot)
+            val desired = computeFlowLayout(virt, availW)
+            for (v in chipViews) {
+                if (v === dc) continue
+                val dest = desired[v] ?: continue
+                val origL = baseLeft[v] ?: v.left.toFloat()
+                val origT = baseTop[v] ?: v.top.toFloat()
+                v.animate()
+                    .translationX(dest.first - origL)
+                    .translationY(dest.second - origT)
+                    .setDuration(175L)
+                    .setInterpolator(DecelerateInterpolator(1.6f))
+                    .start()
+            }
+            refreshPrimaryBorders(virt.firstOrNull())
+            dc.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+    }
+
+    private fun finishDrag() {
+        cancelPending()
+        val dc = dragChip ?: return
+        dragging = false
+        settling = true
+        parent?.requestDisallowInterceptTouchEvent(false)
+
+        val availW = width - paddingLeft - paddingRight
+        val virt = virtualOrder(targetSlot)
+        val finalPos = computeFlowLayout(virt, availW)
+        val dest = finalPos[dc] ?: ((baseLeft[dc] ?: dc.left.toFloat()) to (baseTop[dc] ?: dc.top.toFloat()))
+        val origL = baseLeft[dc] ?: dc.left.toFloat()
+        val origT = baseTop[dc] ?: dc.top.toFloat()
+        val fromSlot = startSlot
+        val toSlot = targetSlot
+
+        dc.animate()
+            .translationX(dest.first - origL)
+            .translationY(dest.second - origT)
+            .scaleX(1f)
+            .scaleY(1f)
+            .alpha(1f)
+            .setDuration(165L)
+            .setInterpolator(DecelerateInterpolator(1.6f))
+            .withEndAction {
+                dc.translationZ = 0f
+                dc.elevation = context.dp(1).toFloat()
+                for (v in chipViews) {
+                    v.animate().cancel()
+                    v.translationX = 0f
+                    v.translationY = 0f
+                }
+                if (toSlot != fromSlot && fromSlot in chipViews.indices && toSlot in chipViews.indices) {
+                    val movedChip = chipViews.removeAt(fromSlot)
+                    chipViews.add(toSlot, movedChip)
+                    if (fromSlot in boundItems.indices && toSlot in boundItems.indices) {
+                        val movedItem = boundItems.removeAt(fromSlot)
+                        boundItems.add(toSlot, movedItem)
+                    }
+                    removeAllViews()
+                    for (v in chipViews) addView(v)
+                    requestLayout()
+                }
+                dragChip = null
+                settling = false
+                refreshPrimaryBorders(chipViews.firstOrNull())
+            }
+            .start()
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachDrag(handle: View, chip: LinearLayout) {
+        handle.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (dragging || settling) return@setOnTouchListener false
+                    downRawX = e.rawX
+                    downRawY = e.rawY
+                    lastRawX = e.rawX
+                    lastRawY = e.rawY
+                    cancelPending()
+                    if (chipViews.size > 1) {
+                        val r = Runnable { beginDrag(chip) }
+                        pendingLongLift = r
+                        uiHandler.postDelayed(r, 140L)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    lastRawX = e.rawX
+                    lastRawY = e.rawY
+                    if (!dragging) {
+                        val dx = lastRawX - downRawX
+                        val dy = lastRawY - downRawY
+                        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                        if (dist > dragSlop) {
+                            if (chipViews.size > 1 && abs(dx) >= abs(dy) * 0.75f) {
+                                beginDrag(chip)
+                            } else {
+                                // User is vertically scrolling the bottom sheet; yield cleanly
+                                cancelPending()
+                                return@setOnTouchListener false
+                            }
+                        }
+                    } else if (dragChip === chip) {
+                        updateDrag()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    cancelPending()
+                    if (dragging && dragChip === chip) {
+                        finishDrag()
+                    } else if (!settling) {
+                        val dist = hypot((e.rawX - downRawX).toDouble(), (e.rawY - downRawY).toDouble()).toFloat()
+                        if (dist <= dragSlop * 1.5f) {
+                            val idx = chipViews.indexOf(chip)
+                            if (idx in boundItems.indices) onTapEditCb?.invoke(idx)
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    cancelPending()
+                    if (dragging && dragChip === chip) finishDrag()
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val totalW = MeasureSpec.getSize(widthMeasureSpec)
+        val availW = maxOf(1, totalW - paddingLeft - paddingRight)
+        val childWSpec = MeasureSpec.makeMeasureSpec(availW, MeasureSpec.AT_MOST)
+        val childHSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+
+        var x = paddingLeft
+        var y = paddingTop
+        var rowH = 0
+        for (i in 0 until childCount) {
+            val child = getChildAt(i)
+            child.measure(childWSpec, childHSpec)
+            val w = child.measuredWidth
+            val h = child.measuredHeight
+            if (x > paddingLeft && x + w > paddingLeft + availW) {
+                x = paddingLeft
+                y += rowH + vGap
+                rowH = 0
+            }
+            x += w + hGap
+            if (h > rowH) rowH = h
+        }
+        val measuredH = y + rowH + paddingBottom
+        setMeasuredDimension(totalW, resolveSize(measuredH, heightMeasureSpec))
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        val availW = maxOf(1, (r - l) - paddingLeft - paddingRight)
+        var x = paddingLeft
+        var y = paddingTop
+        var rowH = 0
+        for (i in 0 until childCount) {
+            val child = getChildAt(i)
+            val w = child.measuredWidth
+            val h = child.measuredHeight
+            if (x > paddingLeft && x + w > paddingLeft + availW) {
+                x = paddingLeft
+                y += rowH + vGap
+                rowH = 0
+            }
+            child.layout(x, y, x + w, y + h)
+            x += w + hGap
+            if (h > rowH) rowH = h
+        }
+    }
+}
+
+fun Context.showFunctionalKeyPicker(currentCode: String, onPick: (String) -> Unit) {
+    val items = Keyboard.SPECIALS.map { code ->
+        val badge = Keyboard.caption(code)
+        val full = Keyboard.fullName(code)
+        val title = if (full.startsWith("$badge ")) full.substring(badge.length + 1) else full
+        val tint = when (code) {
+            "{BS}" -> C.RED
+            "{ENTER}" -> C.BLUE
+            "{SPACE}", "{SHIFT}" -> C.PURPLE
+            "{SYM}", "{ABC}" -> C.AMBER
+            "{NEXT}", "{PREV}" -> C.CYAN
+            "{KB}", "{SWITCH}" -> C.GREEN
+            "{EMOJI}" -> C.ROSE
+            else -> C.VIOLET
+        }
+        val sub = if (currentCode == code) tr("Выбран сейчас") else code
+        SheetItem(
+            icon = badge,
+            tint = tint,
+            title = title,
+            subtitle = sub,
+            badgeTextSizeSp = if (badge.length > 2) 11.5f else 16f
+        ) {
+            onPick(code)
+        }
+    }
+    showMenuSheet(
+        title = tr("Назначить функциональную клавишу"),
+        subtitle = tr("Выберите действие для этой кнопки"),
+        items = items
+    )
+}
 
 fun Context.showScriptPresetPicker(onPick: (ScriptPreset) -> Unit) {
     val allPresets = ScriptPresets.all()

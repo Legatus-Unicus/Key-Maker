@@ -535,65 +535,17 @@ object ScriptPresets {
     // ---------- 10. IPA (International Phonetic Alphabet — 2 pages) ----------
     private fun ipaPages(gc: GlobalControlsConfig?, nm: Int): MutableList<Page> {
         val (left, right, bot) = edgeKeys(gc)
-        val h1 = mapOf(
-            'q' to listOf("ɢ", "ʛ", "ʔ", "ʕ"),
-            'w' to listOf("ʍ", "ɰ", "ʋ"),
-            'e' to listOf("ɛ", "ə", "ɜ", "ɘ", "ɞ", "œ", "ɶ"),
-            'r' to listOf("ɾ", "ɹ", "ʁ", "ʀ", "ɽ", "ɻ", "ɺ"),
-            't' to listOf("θ", "ʈ", "t͡s", "t͡ʃ", "t͡ɕ"),
-            'y' to listOf("ʏ", "ʎ", "ɥ"),
-            'u' to listOf("ʊ", "ʉ", "ɯ", "ʌ", "ɤ"),
-            'i' to listOf("ɪ", "ɨ", "ɯ"),
-            'o' to listOf("ɔ", "ø", "ɵ", "ɒ", "œ", "ɤ"),
-            'p' to listOf("ɸ")
-        )
-        val u1 = mapOf('q' to "ɢ", 'w' to "ʍ", 'e' to "ɛ", 'r' to "ɾ", 't' to "θ", 'y' to "ʏ", 'u' to "ʊ", 'i' to "ɪ", 'o' to "ɔ", 'p' to "ɸ")
-
-        val h2 = mapOf(
-            'a' to listOf("ɑ", "æ", "ɐ", "ɒ", "ʌ", "ə"),
-            's' to listOf("ʃ", "ʂ", "ɕ", "ɬ", "ɮ"),
-            'd' to listOf("ð", "ɖ", "d͡z", "d͡ʒ", "d͡ʑ", "ɗ"),
-            'f' to listOf("ɱ"),
-            'g' to listOf("ɡ", "ɣ", "ɢ", "ɠ", "ʛ"),
-            'h' to listOf("ɦ", "ħ", "ɥ", "ɧ", "ʜ", "ʰ"),
-            'j' to listOf("ʝ", "ɟ", "ʄ", "ʲ"),
-            'k' to listOf("χ", "x", "q"),
-            'l' to listOf("ɫ", "ɬ", "ɮ", "ɭ", "ʎ", "ʟ"),
-            'ʔ' to listOf("ʕ", "ʡ", "ʢ", "ħ")
-        )
-        val u2 = mapOf('a' to "ɑ", 's' to "ʃ", 'd' to "ð", 'f' to "ɱ", 'g' to "ɡ", 'h' to "ɦ", 'j' to "ʝ", 'k' to "χ", 'l' to "ɫ", 'ʔ' to "ʕ")
-
-        val h3 = mapOf(
-            'z' to listOf("ʒ", "ʐ", "ʑ"),
-            'x' to listOf("χ", "ɣ"),
-            'c' to listOf("ç", "ɕ", "t͡s", "t͡ʃ"),
-            'v' to listOf("ʋ", "ʌ", "ⱱ"),
-            'b' to listOf("β", "ɓ", "ʙ"),
-            'n' to listOf("ɲ", "ŋ", "ɳ", "ɴ"),
-            'm' to listOf("ɱ", "ɯ"),
-            'ŋ' to listOf("ɲ", "ɳ", "ɴ"),
-            'ː' to listOf("ˈ", "ˌ", "ˑ", "ʰ", "ʲ", "ʷ", "ˠ", "ˤ", "\u0303", "\u0325", "\u032C", "\u032A", "\u0361")
-        )
-        val u3 = mapOf('z' to "ʒ", 'x' to "χ", 'c' to "ç", 'v' to "ʋ", 'b' to "β", 'n' to "ɲ", 'm' to "ɱ", 'ŋ' to "ɳ", 'ː' to "ˈ")
-
-        val p1Rows = mutableListOf<MutableList<Key>>()
-        if (nm == 2) p1Rows.add(Defaults.digitRow())
-        p1Rows.add(rowFromString("qwertyuiop", nm == 1, h1, u1))
-        p1Rows.add(rowFromString("asdfghjklʔ", false, h2, u2))
-        p1Rows.add(wrapWithShiftBs(rowFromString("zxcvbnmŋː", false, h3, u3), left, right))
-        p1Rows.add(bot)
-
-        // Page 2: Direct-tap IPA vowels, consonants, diacritics & tone bars
-        val p2H4 = mapOf(
-            "ː" to listOf("ˑ", "\u0303", "\u0325", "\u032C", "\u032A", "\u0329", "\u032F", "\u0361"),
-            "ˈ" to listOf("ˌ", "˥", "˦", "˧", "˨", "˩"),
-            "ʰ" to listOf("ʲ", "ʷ", "ˠ", "ˤ", "ʼ", "̚")
+        val p1Rows = mutableListOf<MutableList<Key>>(
+            mutableListOf(k("ɨ"), k("ø", "", listOf("ø\u031E")), k("ɜ", "", listOf("ɞ", "ɛ", "ɝ")), k("ɾ", "", listOf("ɿ")), k("ɫ"), k("ɐ"), k("ɤ", "", listOf("ɤ\u031E")), k("ɵ"), k("œ", "", listOf("ɶ")), k("ʔ", "", listOf("ʡ", "ʢ", "ʕ", "ˀ", "ˁ"))),
+            mutableListOf(k("q", "", listOf("ʠ")), k("w", "", listOf("ʷ", "ʍ")), k("e", "", listOf("3", "ɛ", "ə", "ɜ", "ɘ", "ɞ", "œ", "ɶ")), k("r", "", listOf("ɽ", "ɺ", "ʀ", "ɾ", "ɻ", "ʁ", "ɿ", "d\u0320ɹ\u0320˔", "dɹ\u031D", "tɹ\u031D\u030A", "t\u0320ɹ\u0320\u030A˔", "˞")), k("t", "", listOf("ʈ", "θ", "ts", "tʃ", "ʈʂ", "tɬ", "tɕ", "ᶿ")), k("y", "", listOf("ʎ", "ʏ", "cʎ\u031D\u030A")), k("u", "", listOf("ʊ", "ʉ", "ɯ", "ʌ")), k("i", "", listOf("ɪ", "ɨ", "ɪ\u0308")), k("o", "", listOf("ɔ", "o\u031E")), k("p", "", listOf("ɸ", "pɸ", "p\u032Af"))),
+            mutableListOf(k("a", "", listOf("ɑ", "æ", "ɐ", "ɒ", "ʌ", "ä", "ɒ\u0308")), k("s", "", listOf("ʃ", "ʂ", "ɕ", "ʆ", "ʅ", "ᶴ")), k("d", "", listOf("ð", "ɖ", "d\u0361z", "d\u0361ʒ", "d\u0361ʑ", "ɗ")), k("f", "", listOf("p\u032Af", "ɸ")), k("g", "", listOf("ɡ", "ɣ", "ɢ", "ɠ", "ʛ", "ɠ\u030A", "ɡʟ\u031D", "ʛ\u0325", "ɡɣ", "ˠ")), k("h", "", listOf("ʰ", "ɦ", "ɧ", "ɥ", "ħ", "ʔh", "ʜ")), k("j", "", listOf("ʲ", "ʝ", "ɟ", "ʄ", "ʄ\u030A", "ɟʝ")), k("k", "", listOf("ɧ", "ʞ", "kx", "kʟ\u031D\u030A", "ˣ")), k("l", "ɫ", listOf("ɫ", "ɬ", "ɮ", "ɭ", "ʎ", "ʟ"))),
+            wrapWithShiftBs(listOf(k("z", "", listOf("ʒ", "ʐ", "ʑ", "ʓ", "dz", "dʒ", "ɖʐ", "dʑ", "dʓ")), k("x", "", listOf("χ", "ɧ")), k("c", "", listOf("ç", "ɕ", "t\u0361s", "t\u0361ʃ", "cç", "tɕ", "cʎ\u031D\u030A")), k("v", "", listOf("ʋ", "ʌ", "ⱱ", "b\u032Av")), k("b", "", listOf("β", "ɓ", "ʙ", "ɓ\u0325", "bβ", "b\u032Av")), k("n", "", listOf("ɲ", "ŋ", "ɳ", "ɴ", "ȵ", "ⁿ")), k("m", "", listOf("ɱ", "ɯ", "ɰ", "ɯ\u033D")), k("ː", "", listOf("ˈ", "ˌ", "ˑ", "ʰ", "ʲ", "ʷ", "ˠ", "ˤ", "\u0303", "\u0325", "\u032C", "\u032A", "\u0361"))), left, right),
+            bot
         )
         val p2Rows = mutableListOf<MutableList<Key>>(
-            rowFromString("iɪyʏɨʉɯuʊeø"),
-            rowFromString("əɘɵɤoɛœɜɞʌɔ"),
-            rowFromString("æɐaɶɑɒθðʃʒŋ"),
-            wrapWithShiftBs(rowFromTokens(listOf("ɲ", "ɾ", "ɹ", "ʁ", "ʔ", "ʕ", "ː", "ˈ", "ʰ"), false, p2H4), left, right),
+            mutableListOf(k("\u031D", "", listOf("˔", "\u031E", "˕")), k("\u0339", "", listOf("\u0357", "˒", "\u031C", "\u0351", "˓")), k("\u031F", "", listOf("˖", "˗", "\u0320")), k("ⁿ"), k("ˡ"), k("\u031A"), k("ᵊ"), k("ᶿ"), k("ˣ"), k("ʼ")),
+            mutableListOf(k("\u0329", "", listOf("\u030D")), k("\u032F", "", listOf("\u0311")), k("\u0318", "", listOf("\u0319")), k("\u0308", "", listOf("\u033D")), k("\u0303"), k("\u032A", "", listOf("\u0346", "\u033A", "\u033B")), k("ʷ", "", listOf("\u033C")), k("ʲ"), k("ˠ", "", listOf("\u0334")), k("ˁ", "", listOf("\u0334"))),
+            wrapWithShiftBs(listOf(k("\u0325", "", listOf("\u030A")), k("\u032C"), k("ʰ"), k("\u0324"), k("\u0330"), k("\u0303"), k("˞")), left, right),
             bot.map { it.copy() }.toMutableList()
         )
         return mutableListOf(Page(p1Rows), Page(p2Rows))

@@ -1,15 +1,21 @@
 package app.keymaker
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Dialog
 import android.content.ClipData
 import android.content.Intent
 import android.graphics.Typeface
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import kotlin.math.abs
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -37,8 +43,18 @@ class KeyboardEditorActivity : Activity() {
     private lateinit var modeBarHost: LinearLayout
     private lateinit var previewBox: FrameLayout
     private lateinit var controls: LinearLayout
+    private lateinit var controlsScroll: ScrollView
     private var styleBannerTitle: TextView? = null
     private var styleBannerSub: TextView? = null
+    private var pageBarScroll: HorizontalScrollView? = null
+    private var presetScroll: HorizontalScrollView? = null
+    private val tabScrollY = IntArray(3)
+    private var lastTab = 0
+    private var letterPageScrollX = 0
+    private var symPageScrollX = 0
+    private var presetScrollX = 0
+    private var lastPageBarEditSymbols = false
+    private val dragHandler = Handler(Looper.getMainLooper())
     private var editSymbols = false
     private var letterIdx = 0
     private var symIdx = 0
@@ -123,11 +139,11 @@ class KeyboardEditorActivity : Activity() {
         controls = LinearLayout(this)
         controls.orientation = LinearLayout.VERTICAL
         controls.setPadding(dp(2), dp(8), dp(2), dp(24))
-        val sv = ScrollView(this)
-        sv.isVerticalScrollBarEnabled = true
-        sv.isScrollbarFadingEnabled = false
-        sv.addView(controls)
-        root.addView(sv, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        controlsScroll = ScrollView(this)
+        controlsScroll.isVerticalScrollBarEnabled = true
+        controlsScroll.isScrollbarFadingEnabled = false
+        controlsScroll.addView(controls)
+        root.addView(controlsScroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
         setContentView(root)
         renderAll()
     }
@@ -178,6 +194,12 @@ class KeyboardEditorActivity : Activity() {
                 kb.autoCapStartOverride = fresh.autoCapStartOverride
                 kb.autoCapSentenceOverride = fresh.autoCapSentenceOverride
                 kb.autoReturnSymOverride = fresh.autoReturnSymOverride
+                kb.t9EnabledOverride = fresh.t9EnabledOverride
+                kb.t9AutoCorrectOverride = fresh.t9AutoCorrectOverride
+                kb.t9DictMode = fresh.t9DictMode
+                kb.t9DictIds = fresh.t9DictIds
+                kb.holdHintModeOverride = fresh.holdHintModeOverride
+                kb.t9UndoAutoCorrectOverride = fresh.t9UndoAutoCorrectOverride
                 kb.letterPages = fresh.letterPages
                 kb.symbols = fresh.symbols
             }
@@ -227,6 +249,11 @@ class KeyboardEditorActivity : Activity() {
         overridePendingTransition(R.anim.enter_back, R.anim.exit_back)
     }
 
+    override fun onDestroy() {
+        dragHandler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
     override fun onPause() {
         super.onPause()
         save()
@@ -237,16 +264,22 @@ class KeyboardEditorActivity : Activity() {
         return if (editSymbols) kb.symbols[symIdx] else kb.letterPages[letterIdx]
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun renderModeBar() {
         ensureSymbols()
+        pageBarScroll?.let {
+            if (lastPageBarEditSymbols) symPageScrollX = it.scrollX else letterPageScrollX = it.scrollX
+        }
+        pageBarScroll = null
         modeBarHost.removeAllViews()
         if (tab != 0) {
             modeBarHost.visibility = View.GONE
             return
         }
         modeBarHost.visibility = View.VISIBLE
+        lastPageBarEditSymbols = editSymbols
 
-        // Compact single bar: [Буквы | ?123] + scrollable page pills right beside it!
+        // Compact single bar: [Буквы | ?123] + scrollable, finger-draggable page pills right beside it!
         val bar = LinearLayout(this)
         bar.orientation = LinearLayout.HORIZONTAL
         bar.gravity = Gravity.CENTER_VERTICAL
@@ -263,26 +296,243 @@ class KeyboardEditorActivity : Activity() {
 
         val hs = HorizontalScrollView(this)
         hs.isHorizontalScrollBarEnabled = false
+        hs.clipChildren = false
+        hs.clipToPadding = false
         val row = LinearLayout(this)
         row.orientation = LinearLayout.HORIZONTAL
         row.gravity = Gravity.CENTER_VERTICAL
+        row.clipChildren = false
+        row.clipToPadding = false
+
         val pagesList = if (editSymbols) kb.symbols else kb.letterPages
         val activeIdx = if (editSymbols) symIdx else letterIdx
-        for (idx in pagesList.indices) {
-            val selected = idx == activeIdx
-            val pill = TextView(this)
-            pill.text = tr("Стр. {0}", idx + 1)
-            pill.textSize = 12f
-            pill.setTypeface(pill.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL)
-            pill.setTextColor(if (selected) contrast(C.BLUE) else C.TEXT)
-            pill.setPadding(dp(10), dp(6), dp(10), dp(6))
-            pill.background = if (selected) rounded(C.BLUE, 10) else roundedStroke(C.SURFACE, C.BORDER, 10, 1)
-            pill.setOnClickListener {
-                if (editSymbols) symIdx = idx else letterIdx = idx
-                renderAll()
+        val pillViews = ArrayList<TextView>(pagesList.size)
+
+        fun stylePagePill(tv: TextView, idx: Int, isSel: Boolean, isDrag: Boolean = false) {
+            tv.text = tr("Стр. {0}", idx + 1)
+            tv.setTypeface(null, if (isSel || isDrag) Typeface.BOLD else Typeface.NORMAL)
+            tv.setTextColor(if (isSel || isDrag) contrast(if (isDrag) C.PURPLE else C.BLUE) else C.TEXT)
+            tv.background = when {
+                isDrag -> rounded(C.PURPLE, 10)
+                isSel -> rounded(C.BLUE, 10)
+                else -> roundedStroke(C.SURFACE, C.BORDER, 10, 1)
             }
-            row.addView(pill, lp(WRAP, WRAP, 0f, 2))
         }
+
+        val slopPx = dp(8).toFloat()
+        val edgeZonePx = dp(36).toFloat()
+        val scrollStepPx = dp(10)
+
+        var activeDragIdx = -1
+        for (i in pagesList.indices) {
+            val pill = TextView(this)
+            pill.textSize = 12f
+            pill.setPadding(dp(10), dp(6), dp(10), dp(6))
+            stylePagePill(pill, i, i == activeIdx)
+            pillViews.add(pill)
+            row.addView(pill, lp(WRAP, WRAP, 0f, 2))
+
+            // Short tap switches page without resetting scroll; long-press + drag reorders pages by finger
+            // without detaching views (zero ACTION_CANCEL glitches!).
+            var dragging = false
+            var movedDuringDrag = false
+            var downRawX = 0f
+            var downRawY = 0f
+            var lastRawX = 0f
+            var curIdx = i
+            var longPressTask: Runnable? = null
+            var edgeScrollTask: Runnable? = null
+
+            fun applyDragVisuals(fingerRawX: Float) {
+                val curAct = if (editSymbols) symIdx else letterIdx
+                val hsLoc = IntArray(2)
+                hs.getLocationOnScreen(hsLoc)
+                val xInRow = fingerRawX - hsLoc[0] + hs.scrollX
+                for (k in pillViews.indices) {
+                    val pv = pillViews[k]
+                    val isD = dragging && k == curIdx
+                    stylePagePill(pv, k, k == curAct, isDrag = isD)
+                    if (isD) {
+                        pv.elevation = dp(8).toFloat()
+                        pv.scaleX = 1.08f
+                        pv.scaleY = 1.08f
+                        pv.alpha = 0.95f
+                        val center = pv.left + pv.width / 2f
+                        val maxShift = (pv.width * 0.45f).coerceAtLeast(dp(12).toFloat())
+                        pv.translationX = (xInRow - center).coerceIn(-maxShift, maxShift)
+                    } else {
+                        pv.elevation = 0f
+                        pv.scaleX = 1f
+                        pv.scaleY = 1f
+                        pv.alpha = 1f
+                        if (pv.translationX != 0f) pv.translationX = 0f
+                    }
+                }
+            }
+
+            fun trySwapToFinger(rawX: Float) {
+                val hsLoc = IntArray(2)
+                hs.getLocationOnScreen(hsLoc)
+                val xInRow = rawX - hsLoc[0] + hs.scrollX
+                if (curIdx > 0) {
+                    val leftPill = pillViews[curIdx - 1]
+                    if (xInRow < leftPill.left + leftPill.width * 0.60f) {
+                        val oldIdx = curIdx
+                        val tmpPage = pagesList[oldIdx]
+                        pagesList[oldIdx] = pagesList[oldIdx - 1]
+                        pagesList[oldIdx - 1] = tmpPage
+
+                        val wasActive = if (editSymbols) symIdx else letterIdx
+                        val newActive = when (wasActive) {
+                            oldIdx -> oldIdx - 1
+                            oldIdx - 1 -> oldIdx
+                            else -> wasActive
+                        }
+                        if (editSymbols) symIdx = newActive else letterIdx = newActive
+
+                        curIdx = oldIdx - 1
+                        activeDragIdx = curIdx
+                        movedDuringDrag = true
+                        pill.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        applyDragVisuals(rawX)
+                        // Subtle slide animation on displaced neighbor
+                        val displaced = pillViews[oldIdx]
+                        displaced.translationX = -displaced.width.toFloat() * 0.4f
+                        displaced.animate().translationX(0f).setDuration(110L).start()
+                        return
+                    }
+                }
+                if (curIdx < pillViews.size - 1) {
+                    val rightPill = pillViews[curIdx + 1]
+                    if (xInRow > rightPill.left + rightPill.width * 0.40f) {
+                        val oldIdx = curIdx
+                        val tmpPage = pagesList[oldIdx]
+                        pagesList[oldIdx] = pagesList[oldIdx + 1]
+                        pagesList[oldIdx + 1] = tmpPage
+
+                        val wasActive = if (editSymbols) symIdx else letterIdx
+                        val newActive = when (wasActive) {
+                            oldIdx -> oldIdx + 1
+                            oldIdx + 1 -> oldIdx
+                            else -> wasActive
+                        }
+                        if (editSymbols) symIdx = newActive else letterIdx = newActive
+
+                        curIdx = oldIdx + 1
+                        activeDragIdx = curIdx
+                        movedDuringDrag = true
+                        pill.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        applyDragVisuals(rawX)
+                        val displaced = pillViews[oldIdx]
+                        displaced.translationX = displaced.width.toFloat() * 0.4f
+                        displaced.animate().translationX(0f).setDuration(110L).start()
+                        return
+                    }
+                }
+                applyDragVisuals(rawX)
+            }
+
+            pill.setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        curIdx = i
+                        downRawX = ev.rawX
+                        downRawY = ev.rawY
+                        lastRawX = ev.rawX
+                        dragging = false
+                        movedDuringDrag = false
+                        if (pagesList.size > 1) {
+                            val lpTask = Runnable {
+                                dragging = true
+                                activeDragIdx = curIdx
+                                hs.requestDisallowInterceptTouchEvent(true)
+                                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                applyDragVisuals(lastRawX)
+
+                                val autoScroll = object : Runnable {
+                                    override fun run() {
+                                        if (!dragging) return
+                                        val hsLoc = IntArray(2)
+                                        hs.getLocationOnScreen(hsLoc)
+                                        val relX = lastRawX - hsLoc[0]
+                                        if (relX < edgeZonePx && hs.scrollX > 0) {
+                                            hs.scrollBy(-scrollStepPx, 0)
+                                            trySwapToFinger(lastRawX)
+                                        } else if (relX > hs.width - edgeZonePx) {
+                                            hs.scrollBy(scrollStepPx, 0)
+                                            trySwapToFinger(lastRawX)
+                                        }
+                                        dragHandler.postDelayed(this, 16L)
+                                    }
+                                }
+                                edgeScrollTask = autoScroll
+                                dragHandler.postDelayed(autoScroll, 16L)
+                            }
+                            longPressTask = lpTask
+                            dragHandler.postDelayed(lpTask, 230L)
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        lastRawX = ev.rawX
+                        if (!dragging) {
+                            if (abs(ev.rawX - downRawX) > slopPx || abs(ev.rawY - downRawY) > slopPx) {
+                                longPressTask?.let { dragHandler.removeCallbacks(it) }
+                                longPressTask = null
+                                return@setOnTouchListener false
+                            }
+                            return@setOnTouchListener true
+                        }
+                        hs.requestDisallowInterceptTouchEvent(true)
+                        trySwapToFinger(ev.rawX)
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        longPressTask?.let { dragHandler.removeCallbacks(it) }
+                        longPressTask = null
+                        edgeScrollTask?.let { dragHandler.removeCallbacks(it) }
+                        edgeScrollTask = null
+                        if (dragging) {
+                            dragging = false
+                            activeDragIdx = -1
+                            hs.requestDisallowInterceptTouchEvent(false)
+                            for (pv in pillViews) {
+                                pv.elevation = 0f
+                                pv.scaleX = 1f
+                                pv.scaleY = 1f
+                                pv.alpha = 1f
+                                pv.translationX = 0f
+                            }
+                            if (editSymbols) symPageScrollX = hs.scrollX else letterPageScrollX = hs.scrollX
+                            if (movedDuringDrag) {
+                                save()
+                                renderAll()
+                            } else {
+                                val curAct = if (editSymbols) symIdx else letterIdx
+                                for (k in pillViews.indices) stylePagePill(pillViews[k], k, k == curAct, isDrag = false)
+                            }
+                            return@setOnTouchListener true
+                        }
+                        if (ev.actionMasked == MotionEvent.ACTION_UP &&
+                            abs(ev.rawX - downRawX) <= slopPx &&
+                            abs(ev.rawY - downRawY) <= slopPx
+                        ) {
+                            if (editSymbols) {
+                                symPageScrollX = hs.scrollX
+                                symIdx = i
+                            } else {
+                                letterPageScrollX = hs.scrollX
+                                letterIdx = i
+                            }
+                            renderAll()
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+
         val addPill = TextView(this)
         addPill.text = "＋"
         addPill.textSize = 14f
@@ -294,12 +544,22 @@ class KeyboardEditorActivity : Activity() {
             if (editSymbols) addSymbolPageDialog() else addLetterPageDialog()
         }
         row.addView(addPill, lp(WRAP, WRAP, 0f, 2))
+
         hs.addView(row)
+        pageBarScroll = hs
+        val savedBarX = if (editSymbols) symPageScrollX else letterPageScrollX
+        if (savedBarX > 0) hs.restoreScrollInstant(savedBarX)
+
         bar.addView(hs, LinearLayout.LayoutParams(0, WRAP, 1f))
         modeBarHost.addView(bar, lp())
     }
 
     private fun renderAll() {
+        if (::controlsScroll.isInitialized) tabScrollY[lastTab] = controlsScroll.scrollY
+        presetScroll?.let { presetScrollX = it.scrollX }
+        presetScroll = null
+        lastTab = tab
+
         fontBtn.text = "Aa: " + (kb.font?.substringBeforeLast('.') ?: tr("Сист."))
         tabBarHost.removeAllViews()
         tabBarHost.addView(
@@ -319,6 +579,7 @@ class KeyboardEditorActivity : Activity() {
             1 -> styleControls()
             else -> behaviorControls()
         }
+        if (::controlsScroll.isInitialized) controlsScroll.restoreScrollInstant(tabScrollY[tab])
     }
 
     private fun renderPreview() {
@@ -359,8 +620,53 @@ class KeyboardEditorActivity : Activity() {
         return Triple(lead, mid, trail)
     }
 
-    private fun addRowToCurrentPage() {
+    private fun addRowDialog() {
+        showMenuSheet(
+            title = tr("Добавить строку"),
+            subtitle = tr("Функциональные клавиши (⇧, ⌫) останутся на нижнем ряду символов"),
+            items = listOf(
+                SheetItem("⤒", C.BLUE, tr("Сверху"), tr("Добавить пустую строку в начало клавиатуры")) {
+                    addRowToCurrentPage(top = true)
+                },
+                SheetItem("⤓", C.PURPLE, tr("Снизу"), tr("Добавить пустую строку перед нижним рядом")) {
+                    addRowToCurrentPage(top = false)
+                }
+            )
+        )
+    }
+
+    private fun removeRowDialog() {
         val page = currentPage()
+        val hasNav = page.rows.isNotEmpty() && isNavRow(page.rows.last())
+        if (page.rows.size <= 1 || (hasNav && page.rows.size <= 2)) {
+            Toast.makeText(this, tr("Нельзя удалить последнюю строку символов"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        showMenuSheet(
+            title = tr("Удалить строку"),
+            subtitle = tr("Выберите, с какой стороны убрать строку символов"),
+            items = listOf(
+                SheetItem("⤒", C.RED, tr("Сверху"), tr("Удалить самую верхнюю строку символов"), destructive = true) {
+                    removeRowFromCurrentPage(top = true)
+                },
+                SheetItem("⤓", C.RED, tr("Снизу"), tr("Удалить самую нижнюю строку символов"), destructive = true) {
+                    removeRowFromCurrentPage(top = false)
+                }
+            )
+        )
+    }
+
+    private fun addRowToCurrentPage(top: Boolean) {
+        val page = currentPage()
+        if (top) {
+            val firstRow = page.rows.firstOrNull { !isNavRow(it) }
+            val n = (firstRow?.let { splitRowEdges(it).second.size.takeIf { sz -> sz > 0 } ?: it.size } ?: 10).coerceIn(1, 12)
+            page.rows.add(0, Defaults.blankRow(n))
+            save()
+            renderAll()
+            return
+        }
+
         val hasNav = page.rows.isNotEmpty() && isNavRow(page.rows.last())
         val insertAt = if (hasNav) page.rows.size - 1 else page.rows.size
         val prevIdx = insertAt - 1
@@ -369,7 +675,6 @@ class KeyboardEditorActivity : Activity() {
             val prevRow = page.rows[prevIdx]
             val (lead, mid, trail) = splitRowEdges(prevRow)
             if ((lead.isNotEmpty() || trail.isNotEmpty()) && mid.isNotEmpty()) {
-                // Move Shift / Backspace (and any other edge specials) down to the newly added bottom character row!
                 page.rows[prevIdx] = mid
                 val newRow = mutableListOf<Key>()
                 newRow.addAll(lead)
@@ -388,7 +693,7 @@ class KeyboardEditorActivity : Activity() {
         renderAll()
     }
 
-    private fun removeRowFromCurrentPage() {
+    private fun removeRowFromCurrentPage(top: Boolean) {
         val page = currentPage()
         if (page.rows.size <= 1) return
         val hasNav = isNavRow(page.rows.last())
@@ -396,6 +701,20 @@ class KeyboardEditorActivity : Activity() {
             Toast.makeText(this, tr("Нельзя удалить последнюю строку символов"), Toast.LENGTH_SHORT).show()
             return
         }
+        if (top) {
+            val removed = page.rows.removeAt(0)
+            val (lead, _, trail) = splitRowEdges(removed)
+            if (page.rows.isNotEmpty() && !isNavRow(page.rows[0]) && (lead.isNotEmpty() || trail.isNotEmpty())) {
+                val target = page.rows[0]
+                val (tLead, _, tTrail) = splitRowEdges(target)
+                if (lead.isNotEmpty() && tLead.isEmpty()) target.addAll(0, lead)
+                if (trail.isNotEmpty() && tTrail.isEmpty()) target.addAll(trail)
+            }
+            save()
+            renderAll()
+            return
+        }
+
         val removeIdx = if (hasNav) page.rows.size - 2 else page.rows.size - 1
         val removed = page.rows.removeAt(removeIdx)
         val (lead, _, trail) = splitRowEdges(removed)
@@ -500,6 +819,20 @@ class KeyboardEditorActivity : Activity() {
                 SheetItem("⌨", C.BLUE, tr("Пустая страница (с ⇧ и ⌫)"), tr("Стандартная сетка с нижними и боковыми кнопками")) {
                     addIt(Defaults.lettersBlank(gc, nm))
                 },
+                SheetItem("🌍", C.CYAN, tr("Выбрать готовую раскладку"), tr("QWERTY, ЙЦУКЕН, греческая, арабская, иврит, кана, IPA…")) {
+                    showScriptPresetPicker { preset ->
+                        val newPages = preset.buildPages(gc, nm)
+                        if (newPages.isNotEmpty()) {
+                            val firstAdded = kb.letterPages.size
+                            kb.letterPages.addAll(newPages)
+                            editSymbols = false
+                            letterIdx = firstAdded
+                            save()
+                            renderAll()
+                            Toast.makeText(this, tr("Раскладка «{0}» добавлена", preset.title), Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
                 SheetItem("📋", C.PURPLE, tr("Копия текущей страницы"), tr("Скопировать все клавиши и структуру")) {
                     addIt(clonePage(kb.letterPages[letterIdx]))
                 },
@@ -508,18 +841,6 @@ class KeyboardEditorActivity : Activity() {
                 }
             )
         )
-    }
-
-    private fun moveLetterPage(delta: Int) {
-        ensureSymbols()
-        val target = letterIdx + delta
-        if (target !in kb.letterPages.indices) return
-        val tmp = kb.letterPages[letterIdx]
-        kb.letterPages[letterIdx] = kb.letterPages[target]
-        kb.letterPages[target] = tmp
-        letterIdx = target
-        save()
-        renderAll()
     }
 
     private fun addSymbolPageDialog() {
@@ -545,18 +866,6 @@ class KeyboardEditorActivity : Activity() {
                 }
             )
         )
-    }
-
-    private fun moveSymbolPage(delta: Int) {
-        ensureSymbols()
-        val target = symIdx + delta
-        if (target !in kb.symbols.indices) return
-        val tmp = kb.symbols[symIdx]
-        kb.symbols[symIdx] = kb.symbols[target]
-        kb.symbols[target] = tmp
-        symIdx = target
-        save()
-        renderAll()
     }
 
     private fun clearPageSymbols(page: Page) {
@@ -644,25 +953,22 @@ class KeyboardEditorActivity : Activity() {
                             tokens.forEachIndexed { idx, tok ->
                                 val existing = if (idx < sp.middle.size) sp.middle[idx] else null
                                 if (!editingUpper) {
-                                    if (existing != null && existing.lower == tok) {
+                                    if (sameCount && existing != null) {
+                                        existing.lower = tok
+                                        newMiddle.add(existing)
+                                    } else if (existing != null && existing.lower == tok) {
                                         newMiddle.add(existing)
                                     } else {
                                         val w = if (sameCount && existing != null) existing.weight else 1f
                                         newMiddle.add(Key(tok, "", mutableListOf(), w))
                                     }
                                 } else {
-                                    if (existing != null && existing.effUpper() == tok) {
-                                        newMiddle.add(existing)
-                                    } else if (existing != null && existing.lower.isNotEmpty()) {
-                                        val oldEffU = existing.effUpper()
+                                    if (existing != null) {
                                         existing.upper = tok
-                                        if (existing.lower.uppercase() == oldEffU) {
-                                            existing.lower = tok.lowercase()
-                                        }
                                         newMiddle.add(existing)
                                     } else {
                                         val w = if (sameCount && existing != null) existing.weight else 1f
-                                        newMiddle.add(Key(tok.lowercase(), tok, mutableListOf(), w))
+                                        newMiddle.add(Key("", tok, mutableListOf(), w))
                                     }
                                 }
                             }
@@ -730,8 +1036,8 @@ class KeyboardEditorActivity : Activity() {
             gridBox.orientation = LinearLayout.VERTICAL
             gridBox.setPadding(dp(12), dp(10), dp(12), dp(10))
             gridBox.addView(btnRow(
-                button(tr("＋ Строка")) { addRowToCurrentPage() },
-                outlineButton(tr("− Строка"), withAlpha(C.RED, 55), C.RED) { removeRowFromCurrentPage() }
+                button(tr("＋ Строка")) { addRowDialog() },
+                outlineButton(tr("− Строка"), withAlpha(C.RED, 55), C.RED) { removeRowDialog() }
             ))
             gridBox.addView(btnRow(
                 button(tr("＋ Столбец")) { addColumnDialog() },
@@ -744,16 +1050,10 @@ class KeyboardEditorActivity : Activity() {
             pageBox.orientation = LinearLayout.VERTICAL
             pageBox.setPadding(dp(12), dp(10), dp(12), dp(10))
             pageBox.addView(btnRow(
-                outlineButton(tr("◀ Сдвиг"), C.BORDER, C.TEXT) {
-                    if (editSymbols) moveSymbolPage(-1) else moveLetterPage(-1)
-                },
-                outlineButton(tr("▶ Сдвиг"), C.BORDER, C.TEXT) {
-                    if (editSymbols) moveSymbolPage(1) else moveLetterPage(1)
-                },
                 softButton(tr("＋ Стр."), C.BLUE) {
                     if (editSymbols) addSymbolPageDialog() else addLetterPageDialog()
                 },
-                outlineButton("🗑", withAlpha(C.RED, 55), C.RED) {
+                outlineButton("🗑 " + tr("Удалить страницу"), withAlpha(C.RED, 55), C.RED) {
                     if (editSymbols) {
                         if (kb.symbols.size <= 1) {
                             Toast.makeText(this@KeyboardEditorActivity, tr("Должна остаться хотя бы 1 страница ?123"), Toast.LENGTH_SHORT).show()
@@ -779,6 +1079,12 @@ class KeyboardEditorActivity : Activity() {
                     }
                 }
             ))
+            if (totalPages > 1) {
+                pageBox.addView(
+                    label(tr("Чтобы поменять порядок страниц, зажмите и перетащите нужную «Стр.» пальцем вверху."), 11.5f, C.MUTED),
+                    lp(top = 6)
+                )
+            }
             addView(pageBox, lp())
         }, lp(top = 6))
 
@@ -949,36 +1255,7 @@ class KeyboardEditorActivity : Activity() {
             box.addView(et, lp())
 
             box.setPadding(0, dp(2), 0, dp(4))
-            var subDlg: Dialog? = null
-            if (holdItems.size > 1) {
-                val moveRow = btnRow(
-                    outlineButton(tr("◀ Влево"), C.BORDER, C.TEXT) {
-                        val nv = et.text.toString()
-                        if (nv.isNotEmpty()) holdItems[idx] = nv
-                        if (idx > 0) {
-                            val tmp = holdItems[idx - 1]
-                            holdItems[idx - 1] = holdItems[idx]
-                            holdItems[idx] = tmp
-                            renderHoldChips()
-                        }
-                        subDlg?.dismiss()
-                    },
-                    outlineButton(tr("▶ Вправо"), C.BORDER, C.TEXT) {
-                        val nv = et.text.toString()
-                        if (nv.isNotEmpty()) holdItems[idx] = nv
-                        if (idx < holdItems.size - 1) {
-                            val tmp = holdItems[idx + 1]
-                            holdItems[idx + 1] = holdItems[idx]
-                            holdItems[idx] = tmp
-                            renderHoldChips()
-                        }
-                        subDlg?.dismiss()
-                    }
-                )
-                box.addView(moveRow, lp(top = 8))
-            }
-
-            subDlg = showBottomSheet(
+            showBottomSheet(
                 title = tr("Символ при зажатии #{0}", idx + 1),
                 bodyView = box,
                 actions = listOf(
@@ -997,7 +1274,10 @@ class KeyboardEditorActivity : Activity() {
             )
         }
 
+        holdListBox.clipChildren = false
+        holdListBox.clipToPadding = false
         renderHoldChips = {
+            holdListBox.preserveParentScroll {
             holdListBox.removeAllViews()
             val regLabel = if (editingUpper) tr("Shift / верхний регистр") else tr("нижний регистр")
             holdTitle.text = if (holdItems.isEmpty()) {
@@ -1008,58 +1288,20 @@ class KeyboardEditorActivity : Activity() {
             if (holdItems.isEmpty()) {
                 holdListBox.addView(label(tr("Добавьте один или несколько символов ниже."), 12f, C.MUTED))
             } else {
-                var row: LinearLayout? = null
-                var rowWeight = 0
-                for (idx in holdItems.indices) {
-                    val item = holdItems[idx]
-                    val cap = Keyboard.caption(item)
-                    val units = if (cap.length > 3) 2 else 1
-                    if (row == null || rowWeight + units > 4) {
-                        row = LinearLayout(this)
-                        row.orientation = LinearLayout.HORIZONTAL
-                        holdListBox.addView(row, lp(top = 4))
-                        rowWeight = 0
-                    }
-                    val chip = LinearLayout(this)
-                    chip.orientation = LinearLayout.HORIZONTAL
-                    chip.gravity = Gravity.CENTER_VERTICAL
-                    val bg = rounded(C.SURFACE2, 10)
-                    if (idx == 0) bg.setStroke(dp(1), C.PURPLE)
-                    chip.background = bg
-
-                    val tv = TextView(this)
-                    tv.text = cap
-                    tv.textSize = 18f
-                    tv.setTextColor(C.TEXT)
-                    tv.gravity = Gravity.CENTER
-                    tv.maxLines = 1
-                    tv.ellipsize = TextUtils.TruncateAt.END
-                    tv.minWidth = dp(26)
-                    tv.maxWidth = dp(110)
-                    tv.setPadding(dp(10), dp(6), dp(4), dp(6))
-                    if (!Keyboard.isSpecial(item) && tf != null) tv.typeface = tf
-                    tv.setOnClickListener { editHoldItem(idx) }
-
-                    val del = TextView(this)
-                    del.text = "✕"
-                    del.textSize = 12f
-                    del.setTextColor(C.MUTED)
-                    del.gravity = Gravity.CENTER
-                    del.setPadding(dp(4), dp(6), dp(8), dp(6))
-                    del.setOnClickListener {
-                        holdItems.removeAt(idx)
-                        renderHoldChips()
-                    }
-
-                    chip.addView(tv, LinearLayout.LayoutParams(WRAP, WRAP))
-                    chip.addView(del, LinearLayout.LayoutParams(WRAP, WRAP))
-                    row.addView(chip, lp(WRAP, WRAP, 0f, 3))
-                    rowWeight += units
-                }
+                val chipsView = DraggableHoldChipsView(this)
+                chipsView.setItems(
+                    items = holdItems,
+                    tf = tf,
+                    highlightFirst = true,
+                    onTapEdit = { idx -> editHoldItem(idx) },
+                    onChanged = { renderHoldChips() }
+                )
+                holdListBox.addView(chipsView, lp())
                 holdListBox.addView(
-                    label(tr("В рамке — основной символ над пальцем. Нажмите на символ для правки/перемещения."), 11f, C.MUTED),
+                    label(tr("В рамке — основной символ над пальцем. Перетащите символ, чтобы изменить порядок, или нажмите для правки."), 11f, C.MUTED),
                     lp(top = 4)
                 )
+            }
             }
         }
         renderHoldChips()
@@ -1158,18 +1400,14 @@ class KeyboardEditorActivity : Activity() {
             lp(top = 4)
         )
 
-        col.addView(label(tr("Или функциональная клавиша:"), 13f, C.MUTED), lp(top = 10))
-        val sp = Keyboard.SPECIALS
-        var i = 0
-        while (i < sp.size) {
-            val a = sp[i]
-            val b = if (i + 1 < sp.size) sp[i + 1] else null
-            val r = LinearLayout(this)
-            r.addView(button(Keyboard.fullName(a)) { symEt.setText(a) }, lp(0, WRAP, 1f, 2))
-            if (b != null) r.addView(button(Keyboard.fullName(b)) { symEt.setText(b) }, lp(0, WRAP, 1f, 2))
-            col.addView(r, lp())
-            i += 2
-        }
+        col.addView(
+            softButton(tr("⚙  Назначить функциональную клавишу"), C.AMBER) {
+                showFunctionalKeyPicker(symEt.text.toString().trim()) { code ->
+                    symEt.setText(code)
+                }
+            },
+            lp(top = 12)
+        )
 
         fun applyEdits() {
             val pending = addHoldEt.text.toString().trim()
@@ -1191,61 +1429,57 @@ class KeyboardEditorActivity : Activity() {
             }
 
             val cleanedHolds = holdItems.filter { it.isNotEmpty() }.toMutableList()
-            val oldEffUpper = key.effUpper()
 
-            if (!editingUpper) {
-                if (entered.isEmpty() || Keyboard.isSpecial(entered)) {
-                    key.lower = entered
-                    key.upper = ""
-                    key.customUpperHold = false
-                    key.upperHold.clear()
-                } else {
-                    if (key.upper.isNotEmpty() && key.upper == oldEffUpper) {
-                        key.upper = ""
-                    }
-                    key.lower = entered
-                }
+            if (Keyboard.isSpecial(entered)) {
+                // Functional keys ({SHIFT}, {BS}, {SPACE}, etc.) apply to the entire key
+                key.lower = entered
+                key.upper = ""
+                key.customUpperHold = false
+                key.upperHold.clear()
+                key.hold = cleanedHolds
+            } else if (!editingUpper) {
+                // Editing lower (non-Shift) register: NEVER overwrite or wipe custom Shift (upper) symbol/holds!
+                key.lower = entered
                 key.hold = cleanedHolds
             } else {
-                if (entered.isEmpty() || Keyboard.isSpecial(entered)) {
-                    key.lower = entered
-                    key.upper = ""
-                    key.customUpperHold = false
-                    key.upperHold.clear()
-                    key.hold = cleanedHolds
-                } else {
-                    key.upper = entered
-                    if (key.lower.isEmpty() || key.lower.uppercase() == oldEffUpper) {
-                        key.lower = entered.lowercase()
-                    }
-                    key.upperHold = cleanedHolds
-                    key.customUpperHold = true
-                    if (key.hold.isEmpty() && cleanedHolds.isNotEmpty()) {
-                        key.hold = cleanedHolds
-                            .map { if (Keyboard.isSpecial(it)) it else it.lowercase() }
-                            .toMutableList()
-                    }
-                }
+                // Editing upper (Shift) register: completely independent from lower register!
+                // Any symbol (even lowercase, digit, punctuation, or font glyph) can be assigned without touching key.lower.
+                key.upper = entered
+                key.upperHold = cleanedHolds
+                key.customUpperHold = true
             }
             key.weight = w[0]
             key.radius = rad[0]
         }
 
         col.setPadding(0, dp(2), 0, dp(4))
+        val addSideRow = btnRow(
+            softButton(tr("＋ Слева"), C.PURPLE) {
+                applyEdits()
+                for (row in page.rows) {
+                    val idx = row.indexOf(key)
+                    if (idx >= 0) { row.add(idx, Defaults.k("")); break }
+                }
+                save()
+                renderAll()
+                dlg?.dismiss()
+            },
+            softButton(tr("＋ Справа"), C.PURPLE) {
+                applyEdits()
+                for (row in page.rows) {
+                    val idx = row.indexOf(key)
+                    if (idx >= 0) { row.add(idx + 1, Defaults.k("")); break }
+                }
+                save()
+                renderAll()
+                dlg?.dismiss()
+            }
+        )
         dlg = showBottomSheet(
             title = if (editingUpper) tr("Клавиша · ABC (Shift)") else tr("Клавиша · abc"),
             bodyView = col,
+            extraFooter = addSideRow,
             actions = listOf(
-                SheetAction(tr("Сохранить"), C.BLUE) { applyEdits(); save(); renderAll() },
-                SheetAction(tr("＋ Добавить клавишу справа"), C.PURPLE, soft = true) {
-                    applyEdits()
-                    for (row in page.rows) {
-                        val idx = row.indexOf(key)
-                        if (idx >= 0) { row.add(idx + 1, Defaults.k("")); break }
-                    }
-                    save()
-                    renderAll()
-                },
                 SheetAction(tr("Удалить клавишу"), C.RED, outline = true) {
                     for (row in page.rows) {
                         if (row.remove(key)) {
@@ -1255,7 +1489,8 @@ class KeyboardEditorActivity : Activity() {
                     }
                     save()
                     renderAll()
-                }
+                },
+                SheetAction(tr("Сохранить"), C.BLUE) { applyEdits(); save(); renderAll() }
             ),
             scrollableBody = true
         )
@@ -1354,13 +1589,14 @@ class KeyboardEditorActivity : Activity() {
             }
             resetFnBtn.textSize = 12.5f
 
-            val hasAnyOverride = kb.customTheme || kb.autoCapStartOverride != -1 || kb.autoCapSentenceOverride != -1 || kb.autoReturnSymOverride != -1
+            val hasAnyOverride = kb.customTheme || kb.autoCapStartOverride != -1 || kb.autoCapSentenceOverride != -1 || kb.autoReturnSymOverride != -1 || kb.holdHintModeOverride != -1
             if (hasAnyOverride) {
                 val resetStyleBtn = softButton(tr("Вернуть к общим"), C.BLUE) {
                     kb.customTheme = false
                     kb.autoCapStartOverride = -1
                     kb.autoCapSentenceOverride = -1
                     kb.autoReturnSymOverride = -1
+                    kb.holdHintModeOverride = -1
                     kb.theme = store.globalKeyboardTheme().copy()
                     save()
                     renderAll()
@@ -1406,6 +1642,8 @@ class KeyboardEditorActivity : Activity() {
             grid.addView(rowTop, lp())
             grid.addView(rowBot, lp(top = 2))
             hs.addView(grid)
+            presetScroll = hs
+            hs.restoreScrollInstant(presetScrollX)
             inner.addView(hs, lp())
 
             inner.addView(softButton(tr("🎨  Подобрать стиль по своему цвету"), C.BLUE) {
@@ -1549,12 +1787,110 @@ class KeyboardEditorActivity : Activity() {
             hintWrap.setPadding(dp(14), dp(11), dp(14), dp(12))
             hintWrap.addView(label(tr("Подсказка доп. символов на клавише"), 14f, C.TEXT))
             hintWrap.addView(
-                segmentedControl(listOf(tr("Выкл"), tr("Точка •"), tr("1-й символ")), th.holdHintMode, C.PURPLE) { idx ->
-                    editTheme { it.holdHintMode = idx }
+                label(
+                    if (kb.holdHintModeOverride != -1) tr("Задано отдельно для этой клавиатуры") else tr("Как в общих настройках"),
+                    12f,
+                    C.MUTED
+                ),
+                lp(top = 2)
+            )
+            val hintSelIdx = if (kb.holdHintModeOverride in 0..2) kb.holdHintModeOverride + 1 else 0
+            hintWrap.addView(
+                segmentedControl(listOf(tr("Общие"), tr("Выкл"), tr("Точка •"), tr("1-й символ")), hintSelIdx, C.PURPLE) { idx ->
+                    val next = if (idx == 0) -1 else idx - 1
+                    kb.holdHintModeOverride = next
+                    if (kb.customTheme && next >= 0) kb.theme.holdHintMode = next
+                    save()
+                    renderAll()
                 },
                 lp(top = 8)
             )
             addView(hintWrap, lp())
+        }, lp(top = 6))
+
+        // 1b. Per-keyboard T9 settings
+        controls.addView(sectionHeader(tr("Умный ввод T9 (для этой клавиатуры)")), lp(top = 14))
+        controls.addView(settingsGroup {
+            val t9Wrap = LinearLayout(this@KeyboardEditorActivity)
+            t9Wrap.orientation = LinearLayout.VERTICAL
+            t9Wrap.setPadding(dp(14), dp(11), dp(14), dp(12))
+            t9Wrap.addView(label(tr("Подсказки слов (T9)"), 14f, C.TEXT))
+            val enIdx = when (kb.t9EnabledOverride) {
+                0 -> 1
+                1 -> 2
+                else -> 0
+            }
+            t9Wrap.addView(
+                segmentedControl(listOf(tr("Общие"), tr("Выкл"), tr("Вкл")), enIdx, C.PURPLE) { idx ->
+                    kb.t9EnabledOverride = when (idx) {
+                        1 -> 0
+                        2 -> 1
+                        else -> -1
+                    }
+                    save()
+                    renderAll()
+                },
+                lp(top = 8)
+            )
+            addView(t9Wrap, lp())
+            addView(groupDivider())
+
+            val acWrap = LinearLayout(this@KeyboardEditorActivity)
+            acWrap.orientation = LinearLayout.VERTICAL
+            acWrap.setPadding(dp(14), dp(11), dp(14), dp(12))
+            acWrap.addView(label(tr("Автоисправление по пробелу"), 14f, C.TEXT))
+            val acIdx = when (kb.t9AutoCorrectOverride) {
+                0 -> 1
+                1 -> 2
+                else -> 0
+            }
+            acWrap.addView(
+                segmentedControl(listOf(tr("Общие"), tr("Выкл"), tr("Вкл")), acIdx, C.PURPLE) { idx ->
+                    kb.t9AutoCorrectOverride = when (idx) {
+                        1 -> 0
+                        2 -> 1
+                        else -> -1
+                    }
+                    save()
+                    renderAll()
+                },
+                lp(top = 8)
+            )
+            addView(acWrap, lp())
+            addView(groupDivider())
+
+            val uacWrap = LinearLayout(this@KeyboardEditorActivity)
+            uacWrap.orientation = LinearLayout.VERTICAL
+            uacWrap.setPadding(dp(14), dp(11), dp(14), dp(12))
+            uacWrap.addView(label(tr("Отмена автозамены по ⌫"), 14f, C.TEXT))
+            val uacIdx = when (kb.t9UndoAutoCorrectOverride) {
+                0 -> 1
+                1 -> 2
+                else -> 0
+            }
+            uacWrap.addView(
+                segmentedControl(listOf(tr("Общие"), tr("Выкл"), tr("Вкл")), uacIdx, C.PURPLE) { idx ->
+                    kb.t9UndoAutoCorrectOverride = when (idx) {
+                        1 -> 0
+                        2 -> 1
+                        else -> -1
+                    }
+                    save()
+                    renderAll()
+                },
+                lp(top = 8)
+            )
+            addView(uacWrap, lp())
+            addView(groupDivider())
+
+            val dictModeDesc = when (kb.t9DictMode) {
+                1 -> tr("Только свои словари и самообучение")
+                2 -> tr("Выбрано словарей: {0}", kb.t9DictIds.size)
+                else -> tr("Авто (все активные словари)")
+            }
+            addView(navRow("📚", C.VIOLET, tr("Словари для этой клавиатуры"), dictModeDesc) {
+                openKeyboardT9DictPicker()
+            })
         }, lp(top = 6))
 
         // 2. Keyboard usage & sharing
@@ -1592,6 +1928,63 @@ class KeyboardEditorActivity : Activity() {
                 renderAll()
             }, lp(top = 14))
         }
+    }
+
+    private fun openKeyboardT9DictPicker() {
+        showMenuSheet(
+            title = tr("Словари для «{0}»", kb.name),
+            subtitle = tr("Выберите, какие словари T9 использовать на этой клавиатуре"),
+            items = listOf(
+                SheetItem("✨", C.PURPLE, tr("Авто (все активные словари)"), tr("Движок сам определяет язык по раскладке и тексту")) {
+                    kb.t9DictMode = 0
+                    save()
+                    renderAll()
+                },
+                SheetItem("✎", C.BLUE, tr("Только свои словари и самообучение"), tr("Идеально для выдуманных и редких языков — без чужих автозамен")) {
+                    kb.t9DictMode = 1
+                    save()
+                    renderAll()
+                },
+                SheetItem("📚", C.AMBER, tr("Выбрать конкретные словари…"), tr("Включить только нужные языки или словари для этой клавиатуры")) {
+                    openSpecificDictsMultiPicker()
+                }
+            )
+        )
+    }
+
+    private fun openSpecificDictsMultiPicker() {
+        val allDicts = store.customDicts()
+        val ids = mutableListOf("base")
+        val labels = mutableListOf(tr("Встроенный словарь (RU / EN / DE)"))
+        for (d in allDicts) {
+            ids.add(d.id)
+            labels.add("${d.name} (${d.wordCount})")
+        }
+        val curSel = if (kb.t9DictMode == 2) kb.t9DictIds.toHashSet() else ids.toHashSet()
+        val checked = BooleanArray(ids.size) { ids[it] in curSel }
+
+        showMultiChoiceSheet(
+            title = tr("Словари для «{0}»", kb.name),
+            subtitle = tr("Отметьте нужные словари (самообучение останется активным)"),
+            labels = labels,
+            checked = checked,
+            onSave = { res ->
+                val chosen = mutableListOf<String>()
+                for (i in ids.indices) {
+                    if (res[i]) chosen.add(ids[i])
+                }
+                kb.t9DictMode = 2
+                kb.t9DictIds = chosen
+                save()
+                renderAll()
+            },
+            onSelectAll = {
+                kb.t9DictMode = 2
+                kb.t9DictIds = ids.toMutableList()
+                save()
+                renderAll()
+            }
+        )
     }
 
     private fun exportCurrentKeyboard() {

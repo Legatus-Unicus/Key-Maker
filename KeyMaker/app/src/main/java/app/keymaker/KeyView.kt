@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.ColorFilter
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -45,12 +46,97 @@ class CropDrawable(private val bmp: Bitmap) : Drawable() {
     override fun getOpacity(): Int = PixelFormat.OPAQUE
 }
 
+/**
+ * Bold, wide, unmistakable vector Shift arrow:
+ * - shift == 0: crisp thick hollow outline upward arrow
+ * - shift == 1: bold solid filled upward arrow
+ * - shift == 2: bold solid filled upward arrow + thick Caps Lock underline bar
+ */
+class ShiftArrowView(ctx: Context) : View(ctx) {
+    private var shiftState: Int = 0
+    private var arrowColor: Int = 0xFFFFFFFF.toInt()
+    private var textScalePct: Int = 100
+
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val path = Path()
+    private val capRect = RectF()
+
+    fun setState(shift: Int, color: Int, textScale: Int) {
+        shiftState = shift
+        arrowColor = color
+        textScalePct = textScale.coerceIn(60, 160)
+        invalidate()
+    }
+
+    override fun onDraw(c: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val density = resources.displayMetrics.density
+        val scale = (textScalePct / 100f).coerceIn(0.72f, 1.32f)
+        val maxSide = minOf(w * 0.62f, h * 0.56f)
+        val iconSize = (20.5f * density * scale).coerceAtMost(maxSide).coerceAtLeast(12f * density)
+
+        val cx = w / 2f
+        val isCaps = shiftState == 2
+        val arrowH = if (isCaps) iconSize * 0.80f else iconSize * 0.90f
+        val cy = if (isCaps) h / 2f - iconSize * 0.13f else h / 2f
+
+        val topY = cy - arrowH / 2f
+        val botY = cy + arrowH / 2f
+        val headY = topY + arrowH * 0.54f
+        val headHalfW = iconSize * 0.54f
+        val stemHalfW = iconSize * 0.24f
+
+        path.reset()
+        path.moveTo(cx, topY)
+        path.lineTo(cx + headHalfW, headY)
+        path.lineTo(cx + stemHalfW, headY)
+        path.lineTo(cx + stemHalfW, botY)
+        path.lineTo(cx - stemHalfW, botY)
+        path.lineTo(cx - stemHalfW, headY)
+        path.lineTo(cx - headHalfW, headY)
+        path.close()
+
+        val sw = maxOf(1.9f * density, iconSize * 0.115f)
+        strokePaint.color = arrowColor
+        strokePaint.strokeWidth = sw
+        fillPaint.color = arrowColor
+
+        if (shiftState == 0) {
+            c.drawPath(path, strokePaint)
+        } else {
+            // Solid bold fill + rounded stroke makes the arrow crisp and thick even in white
+            c.drawPath(path, fillPaint)
+            strokePaint.strokeWidth = sw * 0.55f
+            c.drawPath(path, strokePaint)
+        }
+
+        if (isCaps) {
+            val barH = maxOf(2.4f * density, iconSize * 0.14f)
+            val barHalfW = iconSize * 0.40f
+            val barTop = botY + maxOf(2.4f * density, iconSize * 0.14f)
+            capRect.set(cx - barHalfW, barTop, cx + barHalfW, barTop + barH)
+            c.drawRoundRect(capRect, barH / 2f, barH / 2f, fillPaint)
+        }
+    }
+}
+
 class KeyViewHolder(
     val key: Key,
     val cell: FrameLayout,
     val visual: FrameLayout,
     val mainTv: TextView,
-    val hintTv: TextView? = null
+    val hintTv: TextView? = null,
+    val shiftView: ShiftArrowView? = null
 )
 
 fun isNavKeyRow(row: List<Key>): Boolean =
@@ -60,7 +146,7 @@ fun keyboardBackground(kb: Keyboard, bmp: Bitmap?, th: Theme = kb.theme): Drawab
     if (bmp != null) CropDrawable(bmp) else ColorDrawable(th.bg)
 
 fun keyDisplayCaption(t: String, kb: Keyboard, shift: Int): String = when (t) {
-    "{SHIFT}" -> if (shift == 0) "⇧" else if (shift == 1) "⬆" else "⇪"
+    "{SHIFT}" -> ""
     "{SPACE}" -> kb.name
     "{ABC}" -> kb.abcLabel()
     else -> Keyboard.caption(t)
@@ -69,14 +155,23 @@ fun keyDisplayCaption(t: String, kb: Keyboard, shift: Int): String = when (t) {
 fun updateKeyHolderForShift(holder: KeyViewHolder, kb: Keyboard, shift: Int, th: Theme) {
     val t = if (shift != 0) holder.key.effUpper() else holder.key.lower
     val special = Keyboard.isSpecial(t)
-    holder.mainTv.text = keyDisplayCaption(t, kb, shift)
-    val base = when {
-        t == "{SPACE}" -> 13f
-        special -> 18f
-        t.codePointCount(0, t.length) > 2 -> 15f
-        else -> 22f
+    val sv = holder.shiftView
+    if (t == "{SHIFT}" && sv != null) {
+        val fg = contrast(th.fn)
+        sv.visibility = View.VISIBLE
+        sv.setState(shift, fg, th.textScale)
+        holder.mainTv.text = ""
+    } else {
+        sv?.visibility = View.GONE
+        holder.mainTv.text = keyDisplayCaption(t, kb, shift)
+        val base = when {
+            t == "{SPACE}" -> 13f
+            special -> 18f
+            t.codePointCount(0, t.length) > 2 -> 15f
+            else -> 22f
+        }
+        holder.mainTv.textSize = base * th.textScale / 100f
     }
-    holder.mainTv.textSize = base * th.textScale / 100f
     val hTv = holder.hintTv
     if (hTv != null) {
         val activeHolds = if (shift != 0) holder.key.effUpperHold() else holder.key.hold
@@ -127,6 +222,14 @@ fun Context.makeKeyHolder(k: Key, kb: Keyboard, tf: Typeface?, shift: Int, forEd
     if (!special && tf != null) main.typeface = tf
     visual.addView(main, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
+    var shiftArrow: ShiftArrowView? = null
+    if (k.lower == "{SHIFT}" || t == "{SHIFT}") {
+        val sv = ShiftArrowView(this)
+        sv.setState(shift, fg, th.textScale)
+        visual.addView(sv, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        shiftArrow = sv
+    }
+
     val activeHolds = if (shift != 0) k.effUpperHold() else k.hold
     val hints = activeHolds.filter { it.isNotEmpty() }
     val hint = hints.firstOrNull()
@@ -164,7 +267,7 @@ fun Context.makeKeyHolder(k: Key, kb: Keyboard, tf: Typeface?, shift: Int, forEd
 
     if (t.isEmpty() && !forEditor) visual.visibility = View.INVISIBLE
     cell.addView(visual, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-    return KeyViewHolder(k, cell, visual, main, createdHintTv)
+    return KeyViewHolder(k, cell, visual, main, createdHintTv, shiftArrow)
 }
 
 fun Context.makeKey(k: Key, kb: Keyboard, tf: Typeface?, shift: Int, forEditor: Boolean, th: Theme = kb.theme): View =

@@ -33,7 +33,18 @@ class ExportProvider : ContentProvider() {
 
     override fun onCreate(): Boolean = true
 
-    override fun getType(uri: Uri): String = "application/octet-stream"
+    override fun getType(uri: Uri): String {
+        val name = uri.lastPathSegment?.lowercase() ?: return "application/octet-stream"
+        return when {
+            name.endsWith(".pdf") -> "application/pdf"
+            name.endsWith(".png") -> "image/png"
+            name.endsWith(".jpg") || name.endsWith(".jpeg") -> "image/jpeg"
+            name.endsWith(".html") || name.endsWith(".htm") -> "text/html"
+            name.endsWith(".md") -> "text/markdown"
+            name.endsWith(".txt") -> "text/plain"
+            else -> "application/octet-stream"
+        }
+    }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         val f = resolveFile(uri) ?: throw FileNotFoundException("Export file not found: " + uri)

@@ -6,6 +6,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Typeface
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.LruCache
+import java.util.concurrent.Executors
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -21,7 +23,18 @@ import java.util.Locale
 import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.zip.GZIPInputStream
 import java.util.zip.ZipOutputStream
+
+class LangPackSpec(
+    val code: String,
+    val nativeName: String,
+    val badge: String,
+    val accentColor: Int,
+    val urls: List<String>
+)
 
 class ImportResult(
     val keyboard: Keyboard,
@@ -108,11 +121,89 @@ object Cmap {
 class Store(private val ctx: Context) {
     private val fontsDir = File(ctx.filesDir, "fonts").apply { mkdirs() }
     private val dictsDir = File(ctx.filesDir, "t9_dicts").apply { mkdirs() }
+    private val noteImgsDir = File(ctx.filesDir, "note_imgs").apply { mkdirs() }
     private val prefs = ctx.getSharedPreferences("keymaker", Context.MODE_PRIVATE)
 
     companion object {
+        const val SCRIPT_LATIN = 1
+        const val SCRIPT_CYRILLIC = 2
+        const val SCRIPT_ARABIC = 4
+        const val SCRIPT_HEBREW = 8
+        const val SCRIPT_GREEK = 16
+        const val SCRIPT_OTHER = 32
+
+        private val cacheLock = Any()
         private val cache = HashMap<String, Typeface>()
-        private val bgCache = HashMap<String, Bitmap>()
+        private val jsonArrCache = HashMap<String, String>()
+        private val dictScriptCache = HashMap<String, Int>()
+        private val ioExecutor = Executors.newSingleThreadExecutor()
+
+        private val maxMemKb: Int = (Runtime.getRuntime().maxMemory() / 1024L).toInt().coerceAtLeast(32768)
+
+        private val bgCache = object : LruCache<String, Bitmap>((maxMemKb / 18).coerceIn(3072, 20480)) {
+            override fun sizeOf(key: String, value: Bitmap): Int =
+                (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+
+        private val noteImgCache = object : LruCache<String, Bitmap>((maxMemKb / 14).coerceIn(4096, 28672)) {
+            override fun sizeOf(key: String, value: Bitmap): Int =
+                (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+
+        fun trimMemory(aggressive: Boolean) {
+            if (aggressive) {
+                bgCache.evictAll()
+                noteImgCache.evictAll()
+            } else {
+                bgCache.trimToSize(bgCache.maxSize() / 3)
+                noteImgCache.trimToSize(noteImgCache.maxSize() / 3)
+            }
+        }
+
+        private fun writeTextAtomic(file: File, text: String) {
+            try {
+                file.parentFile?.mkdirs()
+                val tmp = File(file.parentFile, file.name + ".tmp")
+                tmp.writeText(text, Charsets.UTF_8)
+                if (!tmp.renameTo(file)) {
+                    file.writeText(text, Charsets.UTF_8)
+                    tmp.delete()
+                }
+            } catch (_: Exception) {
+                try {
+                    file.writeText(text, Charsets.UTF_8)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        fun scriptMaskForWord(w: String): Int {
+            var mask = 0
+            var i = 0
+            while (i < w.length) {
+                val cp = w.codePointAt(i)
+                i += Character.charCount(cp)
+                if (!Character.isLetter(cp)) continue
+                mask = mask or when (cp) {
+                    in 0x0041..0x024F, in 0x1E00..0x1EFF -> SCRIPT_LATIN
+                    in 0x0400..0x052F -> SCRIPT_CYRILLIC
+                    in 0x0600..0x06FF, in 0x0750..0x077F -> SCRIPT_ARABIC
+                    in 0x0590..0x05FF -> SCRIPT_HEBREW
+                    in 0x0370..0x03FF, in 0x1F00..0x1FFF -> SCRIPT_GREEK
+                    else -> SCRIPT_OTHER
+                }
+            }
+            return mask
+        }
+
+        fun scriptMaskForPackCode(packCode: String?): Int = when (packCode) {
+            "ru", "uk" -> SCRIPT_CYRILLIC
+            "en", "de", "pl", "hu", "es", "fr", "it", "pt", "tr", "eo" -> SCRIPT_LATIN
+            "ar" -> SCRIPT_ARABIC
+            "he" -> SCRIPT_HEBREW
+            "el" -> SCRIPT_GREEK
+            else -> 0
+        }
     }
 
     // ---------- fonts ----------
@@ -123,19 +214,21 @@ class Store(private val ctx: Context) {
 
     fun typeface(name: String?): Typeface? {
         if (name == null) return null
-        cache[name]?.let { return it }
+        synchronized(cacheLock) {
+            cache[name]?.let { return it }
+        }
         return try {
             val t = Typeface.createFromFile(File(fontsDir, name))
-            cache[name] = t
+            synchronized(cacheLock) { cache[name] = t }
             t
-        } catch (e: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
 
     fun deleteFont(name: String) {
         File(fontsDir, name).delete()
-        cache.remove(name)
+        synchronized(cacheLock) { cache.remove(name) }
         val ns = globalNoteStyle()
         if (ns.font == name) {
             ns.font = null
@@ -164,7 +257,7 @@ class Store(private val ctx: Context) {
             f.delete()
             return null
         }
-        cache.remove(name)
+        synchronized(cacheLock) { cache.remove(name) }
         return name
     }
 
@@ -184,6 +277,32 @@ class Store(private val ctx: Context) {
     }
 
     // ---------- background images ----------
+    private fun decodeFileBounded(file: File, maxSide: Int, allowRgb565: Boolean): Bitmap? {
+        if (!file.isFile) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) sample *= 2
+        val prefer565 = allowRgb565 && (file.name.endsWith(".jpg", ignoreCase = true) || file.name.endsWith(".jpeg", ignoreCase = true))
+        for (attempt in 0..1) {
+            try {
+                val dec = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    if (prefer565 || attempt > 0) inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                val bmp = BitmapFactory.decodeFile(file.absolutePath, dec)
+                if (bmp != null) return bmp
+            } catch (_: OutOfMemoryError) {
+                trimMemory(aggressive = true)
+                sample *= 2
+            } catch (_: Exception) {
+                return null
+            }
+        }
+        return null
+    }
+
     fun importBg(kbId: String, uri: Uri): String? {
         return try {
             val dir = File(ctx.filesDir, "bg").apply { mkdirs() }
@@ -191,38 +310,56 @@ class Store(private val ctx: Context) {
             opts.inJustDecodeBounds = true
             ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
             var sample = 1
-            while (opts.outWidth / sample > 1600 || opts.outHeight / sample > 1600) sample *= 2
-            val o2 = BitmapFactory.Options()
-            o2.inSampleSize = sample
+            while (opts.outWidth / sample > 1440 || opts.outHeight / sample > 1440) sample *= 2
+            val o2 = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
             val bmp = ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o2) }
                 ?: return null
-            val name = kbId + "_" + System.currentTimeMillis() + ".jpg"
-            File(dir, name).outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 88, it) }
-            name
-        } catch (e: Exception) {
+            try {
+                val name = kbId + "_" + System.currentTimeMillis() + ".jpg"
+                File(dir, name).outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 86, it) }
+                name
+            } finally {
+                bmp.recycle()
+            }
+        } catch (_: Throwable) {
+            trimMemory(aggressive = true)
             null
         }
     }
 
     fun bgBitmap(name: String?): Bitmap? {
-        if (name == null) return null
-        bgCache[name]?.let { return it }
-        val f = File(ctx.filesDir, "bg/" + name)
-        if (!f.exists()) return null
-        val b = BitmapFactory.decodeFile(f.path) ?: return null
-        bgCache[name] = b
+        if (name.isNullOrEmpty()) return null
+        bgCache.get(name)?.let { if (!it.isRecycled) return it }
+        val f = File(ctx.filesDir, "bg/$name")
+        val b = decodeFileBounded(f, maxSide = 1280, allowRgb565 = true) ?: return null
+        bgCache.put(name, b)
         return b
     }
 
-    // ---------- json helpers ----------
-    private fun readArr(name: String): JSONArray = try {
-        JSONArray(File(ctx.filesDir, name).readText())
-    } catch (e: Exception) {
-        JSONArray()
+    // ---------- json helpers (RAM-cached + atomic async disk flush) ----------
+    private fun readArr(name: String): JSONArray {
+        val cached = synchronized(cacheLock) { jsonArrCache[name] }
+        if (cached != null) {
+            return try { JSONArray(cached) } catch (_: Exception) { JSONArray() }
+        }
+        val raw = try {
+            val f = File(ctx.filesDir, name)
+            if (f.isFile) f.readText(Charsets.UTF_8) else "[]"
+        } catch (_: Exception) {
+            "[]"
+        }
+        synchronized(cacheLock) { jsonArrCache[name] = raw }
+        return try { JSONArray(raw) } catch (_: Exception) { JSONArray() }
     }
 
     private fun writeArr(name: String, a: JSONArray) {
-        File(ctx.filesDir, name).writeText(a.toString())
+        val raw = a.toString()
+        synchronized(cacheLock) { jsonArrCache[name] = raw }
+        val target = File(ctx.filesDir, name)
+        ioExecutor.execute { writeTextAtomic(target, raw) }
     }
 
     private fun keyJson(k: Key): JSONObject {
@@ -336,13 +473,18 @@ class Store(private val ctx: Context) {
 
     fun effectiveTheme(k: Keyboard): Theme {
         val base = k.effectiveTheme(globalKeyboardTheme())
-        if (k.autoCapStartOverride == -1 && k.autoCapSentenceOverride == -1 && k.autoReturnSymOverride == -1) {
+        if (k.autoCapStartOverride == -1 &&
+            k.autoCapSentenceOverride == -1 &&
+            k.autoReturnSymOverride == -1 &&
+            k.holdHintModeOverride == -1
+        ) {
             return base
         }
         val res = base.copy()
         if (k.autoCapStartOverride != -1) res.autoCapStart = k.autoCapStartOverride == 1
         if (k.autoCapSentenceOverride != -1) res.autoCapSentence = k.autoCapSentenceOverride == 1
         if (k.autoReturnSymOverride != -1) res.autoReturnFromSymbols = k.autoReturnSymOverride == 1
+        if (k.holdHintModeOverride != -1) res.holdHintMode = k.holdHintModeOverride.coerceIn(0, 2)
         return res
     }
 
@@ -355,6 +497,7 @@ class Store(private val ctx: Context) {
             k.autoCapStartOverride = -1
             k.autoCapSentenceOverride = -1
             k.autoReturnSymOverride = -1
+            k.holdHintModeOverride = -1
         }
         writeKeyboards(list)
     }
@@ -371,6 +514,7 @@ class Store(private val ctx: Context) {
             k.autoCapStartOverride = -1
             k.autoCapSentenceOverride = -1
             k.autoReturnSymOverride = -1
+            k.holdHintModeOverride = -1
         }
         writeKeyboards(list)
     }
@@ -542,11 +686,27 @@ class Store(private val ctx: Context) {
                 enabled = o.optBoolean("en", true),
                 autoCorrect = o.optBoolean("ac", true),
                 learn = o.optBoolean("lr", true),
-                useSystemSpell = o.optBoolean("sys", true)
+                useSystemSpell = o.optBoolean("sys", true),
+                nextWordPredict = o.optBoolean("nw", true),
+                undoAutoCorrectOnBackspace = o.optBoolean("uac", true),
+                contextRealWord = o.optBoolean("crw", true),
+                touchCalibration = o.optBoolean("tc", true),
+                layoutSwitchDetect = o.optBoolean("lsd", true),
+                autoDiacritics = o.optBoolean("ad", true)
             )
         } catch (e: Exception) {
             T9Config()
         }
+    }
+
+    fun effectiveT9Config(k: Keyboard?): T9Config {
+        val base = t9Config()
+        if (k == null) return base
+        val res = base.copy()
+        if (k.t9EnabledOverride != -1) res.enabled = k.t9EnabledOverride == 1
+        if (k.t9AutoCorrectOverride != -1) res.autoCorrect = k.t9AutoCorrectOverride == 1
+        if (k.t9UndoAutoCorrectOverride != -1) res.undoAutoCorrectOnBackspace = k.t9UndoAutoCorrectOverride == 1
+        return res
     }
 
     fun saveT9Config(c: T9Config) {
@@ -555,6 +715,12 @@ class Store(private val ctx: Context) {
         o.put("ac", c.autoCorrect)
         o.put("lr", c.learn)
         o.put("sys", c.useSystemSpell)
+        o.put("nw", c.nextWordPredict)
+        o.put("uac", c.undoAutoCorrectOnBackspace)
+        o.put("crw", c.contextRealWord)
+        o.put("tc", c.touchCalibration)
+        o.put("lsd", c.layoutSwitchDetect)
+        o.put("ad", c.autoDiacritics)
         prefs.edit()
             .putString("t9_config", o.toString())
             .putLong("t9_ver", System.currentTimeMillis())
@@ -567,6 +733,30 @@ class Store(private val ctx: Context) {
         prefs.edit().putLong("t9_ver", System.currentTimeMillis()).apply()
     }
 
+    fun availableLangPacks(): List<LangPackSpec> {
+        fun gh(code: String): List<String> = listOf(
+            "https://raw.githubusercontent.com/hermitdave/FrequencyWords/master/content/2018/$code/${code}_50k.txt",
+            "https://raw.githubusercontent.com/hermitdave/FrequencyWords/master/content/2016/$code/${code}_50k.txt"
+        )
+        return listOf(
+            LangPackSpec("ru", "Русский (50 000)", "RU", 0xFF2DD4BF.toInt(), gh("ru")),
+            LangPackSpec("en", "English (50 000)", "EN", 0xFF5B7CFA.toInt(), gh("en")),
+            LangPackSpec("de", "Deutsch (50 000)", "DE", 0xFFD97706.toInt(), gh("de")),
+            LangPackSpec("uk", "Українська (50 000)", "UK", 0xFF38BDF8.toInt(), gh("uk")),
+            LangPackSpec("pl", "Polski (50 000)", "PL", 0xFFFB7185.toInt(), gh("pl")),
+            LangPackSpec("hu", "Magyar (50 000)", "HU", 0xFF10B981.toInt(), gh("hu")),
+            LangPackSpec("es", "Español (50 000)", "ES", 0xFFF59E0B.toInt(), gh("es")),
+            LangPackSpec("fr", "Français (50 000)", "FR", 0xFF6366F1.toInt(), gh("fr")),
+            LangPackSpec("it", "Italiano (50 000)", "IT", 0xFF22C55E.toInt(), gh("it")),
+            LangPackSpec("pt", "Português (50 000)", "PT", 0xFF16A34A.toInt(), gh("pt")),
+            LangPackSpec("tr", "Türkçe (50 000)", "TR", 0xFFEF4444.toInt(), gh("tr")),
+            LangPackSpec("ar", "العربية (50 000)", "AR", 0xFF10B981.toInt(), gh("ar")),
+            LangPackSpec("he", "עברית (50 000)", "HE", 0xFF3B82F6.toInt(), gh("he")),
+            LangPackSpec("el", "Ελληνικά (50 000)", "EL", 0xFF0284C7.toInt(), gh("el")),
+            LangPackSpec("eo", "Esperanto", "EO", 0xFF14B8A6.toInt(), gh("eo"))
+        )
+    }
+
     fun customDicts(): MutableList<CustomDictInfo> {
         val a = readArr("t9_dicts.json")
         val out = mutableListOf<CustomDictInfo>()
@@ -575,13 +765,15 @@ class Store(private val ctx: Context) {
                 val o = a.getJSONObject(i)
                 val fn = o.getString("fn")
                 if (!File(dictsDir, fn).isFile) continue
+                val pc = if (o.isNull("pc")) null else o.optString("pc", "").ifEmpty { null }
                 out.add(
                     CustomDictInfo(
                         id = o.getString("id"),
                         name = o.optString("name", tr("Словарь")),
                         fileName = fn,
                         wordCount = o.optInt("cnt", 0),
-                        enabled = o.optBoolean("en", true)
+                        enabled = o.optBoolean("en", true),
+                        packCode = pc
                     )
                 )
             } catch (_: Exception) {
@@ -599,62 +791,122 @@ class Store(private val ctx: Context) {
             o.put("fn", d.fileName)
             o.put("cnt", d.wordCount)
             o.put("en", d.enabled)
+            if (d.packCode != null) o.put("pc", d.packCode)
             a.put(o)
         }
         writeArr("t9_dicts.json", a)
         bumpT9Version()
     }
 
-    private fun parseWordListText(rawText: String): LinkedHashMap<String, Int> {
-        val map = LinkedHashMap<String, Int>()
-        val lines = rawText.lineSequence()
-        for (rawLine in lines) {
+    private fun parseWordListStream(reader: java.io.BufferedReader, maxWords: Int = 100000): LinkedHashMap<String, Int> {
+        val map = LinkedHashMap<String, Int>(8192)
+        val rawEntries = ArrayList<Pair<String, Long>>(8192)
+        var maxRawFreq = 1L
+        var anyWeighted = false
+
+        reader.forEachLine { rawLine ->
+            if (rawEntries.size >= maxWords * 2 && map.size >= maxWords) return@forEachLine
             val line = rawLine.trim()
-            if (line.isEmpty() || line.startsWith("#")) continue
-            // Try frequency pair format: "word\t123" or "word,123" or "word;123" or "word 123"
-            val parts = line.split(Regex("[\\t,;\\s]+")).filter { it.isNotEmpty() }
-            if (parts.size == 2 && parts[1].toIntOrNull() != null) {
-                val w = cleanDictToken(parts[0])
-                val freq = (parts[1].toIntOrNull() ?: 1).coerceIn(1, 50000)
-                if (w != null) {
-                    map[w] = maxOf(map[w] ?: 0, freq)
-                }
-            } else {
-                for (tok in parts) {
-                    val w = cleanDictToken(tok) ?: continue
-                    map[w] = (map[w] ?: 0) + 1
+            if (line.isEmpty() || line.startsWith("#")) return@forEachLine
+
+            val sep = line.indexOfAny(charArrayOf('\t', ' ', ',', ';'))
+            if (sep > 0) {
+                val left = line.substring(0, sep)
+                val right = line.substring(sep + 1).trim()
+                val num = right.toLongOrNull()
+                if (num != null && num > 0L) {
+                    val w = cleanDictToken(left)
+                    if (w != null) {
+                        anyWeighted = true
+                        if (num > maxRawFreq) maxRawFreq = num
+                        rawEntries.add(w to num)
+                    }
+                    return@forEachLine
                 }
             }
-            if (map.size >= 40000) break
+            for (tok in line.split(Regex("[\\t,;\\s]+"))) {
+                val w = cleanDictToken(tok) ?: continue
+                map[w] = (map[w] ?: 0) + 1
+                if (map.size >= maxWords) break
+            }
+        }
+
+        if (anyWeighted && rawEntries.isNotEmpty()) {
+            val denom = kotlin.math.ln((maxRawFreq + 1).toDouble()).coerceAtLeast(1.0)
+            for ((w, rawF) in rawEntries) {
+                if (map.size >= maxWords && !map.containsKey(w)) break
+                val norm = (10.0 + 4990.0 * (kotlin.math.ln((rawF + 1).toDouble()) / denom)).toInt().coerceIn(10, 5000)
+                val prev = map[w] ?: 0
+                if (norm > prev) map[w] = norm
+            }
         }
         return map
     }
 
+    private fun parseWordListText(rawText: String): LinkedHashMap<String, Int> =
+        parseWordListStream(rawText.reader().buffered(), 100000)
+
     private fun cleanDictToken(raw: String): String? {
         var s = raw.trim()
-        // Strip leading/trailing common ASCII/typographic punctuation while preserving letters, marks, PUA, apostrophe/hyphen inside
-        val punct = ".,!?;:\"'«»()[]{}<>«»—–…/\\|@#$%^&*+=~`"
+        val punct = ".,!?;:\"'«»()[]{}<>—–…/\\|@#$%^&*+=~`"
         while (s.isNotEmpty() && s.first() in punct) s = s.substring(1)
         while (s.isNotEmpty() && s.last() in punct) s = s.substring(0, s.length - 1)
         if (s.length < 2 || s.length > 48) return null
-        if (s.all { it.isDigit() }) return null
+        if (s.all { it.isDigit() || it == '-' || it == '\'' }) return null
         return s.lowercase()
     }
 
-    private fun saveDictMap(name: String, words: Map<String, Int>): CustomDictInfo? {
+    private fun saveDictMap(name: String, words: Map<String, Int>, packCode: String? = null): CustomDictInfo? {
         if (words.isEmpty()) return null
-        val id = UUID.randomUUID().toString()
-        val fn = id + ".txt"
-        val sb = StringBuilder(words.size * 12)
-        for ((w, freq) in words) {
-            sb.append(w).append('\t').append(freq).append('\n')
-        }
-        File(dictsDir, fn).writeText(sb.toString(), Charsets.UTF_8)
-        val info = CustomDictInfo(id, name.ifBlank { tr("Мой словарь") }, fn, words.size, true)
         val list = customDicts()
+        if (packCode != null) {
+            val prev = list.firstOrNull { it.packCode == packCode }
+            if (prev != null) {
+                File(dictsDir, prev.fileName).delete()
+                list.remove(prev)
+            }
+        }
+        val id = if (packCode != null) "pack_$packCode" else UUID.randomUUID().toString()
+        val fn = id + ".txt"
+        File(dictsDir, fn).bufferedWriter(Charsets.UTF_8).use { bw ->
+            for ((w, freq) in words) {
+                bw.write(w)
+                bw.write('\t'.code)
+                bw.write(freq.toString())
+                bw.newLine()
+            }
+        }
+        val info = CustomDictInfo(id, name.ifBlank { tr("Мой словарь") }, fn, words.size, true, packCode)
         list.add(0, info)
         writeCustomDicts(list)
         return info
+    }
+
+    fun downloadLanguagePack(pack: LangPackSpec): CustomDictInfo? {
+        for (urlStr in pack.urls) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15000
+                    readTimeout = 25000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "KeyMaker-Android/3.7")
+                }
+                if (conn.responseCode != HttpURLConnection.HTTP_OK) continue
+                val words = conn.inputStream.buffered().use { ins ->
+                    val stream = if (urlStr.endsWith(".gz", ignoreCase = true)) GZIPInputStream(ins) else ins
+                    parseWordListStream(stream.bufferedReader(Charsets.UTF_8), 60000)
+                }
+                if (words.size >= 500) {
+                    val cleanName = pack.nativeName.substringBefore(" (").trim()
+                    return saveDictMap(cleanName, words, packCode = pack.code)
+                }
+            } catch (_: Exception) {
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return null
     }
 
     fun importCustomDict(uri: Uri): CustomDictInfo? {
@@ -666,13 +918,13 @@ class Store(private val ctx: Context) {
                     if (i >= 0) dispName = c.getString(i)
                 }
             }
-            val cleanName = dispName.substringBeforeLast('.').ifBlank { dispName }
-            val bytes = ctx.contentResolver.openInputStream(uri)?.use { readBounded(it, 15 * 1024 * 1024) }
-                ?: return null
-            if (bytes.isEmpty()) return null
-            val text = String(bytes, Charsets.UTF_8).removePrefix("\uFEFF")
-            val words = parseWordListText(text)
-            saveDictMap(cleanName, words)
+            val isGz = dispName.endsWith(".gz", ignoreCase = true)
+            val cleanName = dispName.removeSuffix(".gz").substringBeforeLast('.').ifBlank { dispName }
+            val words = ctx.contentResolver.openInputStream(uri)?.use { rawIn ->
+                val ins = if (isGz) GZIPInputStream(rawIn.buffered()) else rawIn.buffered()
+                parseWordListStream(ins.bufferedReader(Charsets.UTF_8), 100000)
+            } ?: return null
+            saveDictMap(cleanName, words, packCode = null)
         } catch (e: Exception) {
             null
         }
@@ -680,7 +932,7 @@ class Store(private val ctx: Context) {
 
     fun addManualDictWords(name: String, rawText: String): CustomDictInfo? {
         val words = parseWordListText(rawText)
-        return saveDictMap(name.ifBlank { tr("Ручной словарь") }, words)
+        return saveDictMap(name.ifBlank { tr("Ручной словарь") }, words, packCode = null)
     }
 
     fun toggleCustomDict(id: String, enabled: Boolean) {
@@ -692,26 +944,72 @@ class Store(private val ctx: Context) {
     fun deleteCustomDict(id: String) {
         val list = customDicts()
         val target = list.firstOrNull { it.id == id }
-        if (target != null) File(dictsDir, target.fileName).delete()
+        if (target != null) {
+            File(dictsDir, target.fileName).delete()
+            synchronized(cacheLock) { dictScriptCache.remove(target.fileName) }
+        }
         writeCustomDicts(list.filter { it.id != id })
     }
 
-    fun loadEnabledCustomDictWords(): HashMap<String, Int> {
-        val out = HashMap<String, Int>()
+    private fun detectDictScriptMask(d: CustomDictInfo): Int {
+        val byPack = scriptMaskForPackCode(d.packCode)
+        if (byPack != 0) return byPack
+        synchronized(cacheLock) {
+            dictScriptCache[d.fileName]?.let { return it }
+        }
+        val f = File(dictsDir, d.fileName)
+        var mask = 0
+        if (f.isFile) {
+            try {
+                f.bufferedReader(Charsets.UTF_8).use { br ->
+                    var checked = 0
+                    while (checked < 40) {
+                        val line = br.readLine() ?: break
+                        val tab = line.indexOf('\t')
+                        val w = if (tab > 0) line.substring(0, tab) else line.trim()
+                        if (w.length >= 2) {
+                            mask = mask or scriptMaskForWord(w)
+                            checked++
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        if (mask == 0) mask = SCRIPT_OTHER
+        synchronized(cacheLock) { dictScriptCache[d.fileName] = mask }
+        return mask
+    }
+
+    fun loadDictWordsForIds(
+        onlyUserCustom: Boolean = false,
+        specificIds: Set<String>? = null,
+        scriptMask: Int = 0
+    ): HashMap<String, Int> {
+        val out = HashMap<String, Int>(16384)
         for (d in customDicts()) {
-            if (!d.enabled) continue
+            val include = when {
+                specificIds != null -> d.id in specificIds
+                onlyUserCustom -> d.enabled && d.packCode == null
+                else -> d.enabled
+            }
+            if (!include) continue
+            if (specificIds == null && scriptMask != 0 && (scriptMask and SCRIPT_OTHER) == 0) {
+                val dMask = detectDictScriptMask(d)
+                if ((dMask and scriptMask) == 0) continue
+            }
             val f = File(dictsDir, d.fileName)
             if (!f.isFile) continue
             try {
-                f.forEachLine(Charsets.UTF_8) { line ->
-                    val tab = line.indexOf('\t')
-                    if (tab > 0) {
-                        val w = line.substring(0, tab)
-                        val freq = line.substring(tab + 1).toIntOrNull() ?: 1
-                        out[w] = maxOf(out[w] ?: 0, freq)
-                    } else if (line.isNotBlank()) {
-                        val w = line.trim()
-                        out[w] = maxOf(out[w] ?: 0, 1)
+                f.bufferedReader(Charsets.UTF_8).use { br ->
+                    br.forEachLine { line ->
+                        val tab = line.indexOf('\t')
+                        if (tab > 0) {
+                            val w = line.substring(0, tab)
+                            val freq = line.substring(tab + 1).toIntOrNull() ?: 10
+                            val prev = out[w] ?: 0
+                            if (freq > prev) out[w] = freq
+                        }
                     }
                 }
             } catch (_: Exception) {
@@ -720,19 +1018,59 @@ class Store(private val ctx: Context) {
         return out
     }
 
-    private fun learnedFile() = File(ctx.filesDir, "t9_learned.txt")
+    fun loadCrossLayoutExactWords(excludeScriptMask: Int, maxPerDict: Int = 9000): HashSet<String> {
+        val out = HashSet<String>(16384)
+        if (excludeScriptMask == 0) return out
+        for (d in customDicts()) {
+            if (!d.enabled) continue
+            val dMask = detectDictScriptMask(d)
+            if ((dMask and excludeScriptMask) != 0) continue
+            val f = File(dictsDir, d.fileName)
+            if (!f.isFile) continue
+            try {
+                f.bufferedReader(Charsets.UTF_8).use { br ->
+                    var count = 0
+                    while (count < maxPerDict) {
+                        val line = br.readLine() ?: break
+                        val tab = line.indexOf('\t')
+                        if (tab > 0) {
+                            val w = line.substring(0, tab)
+                            if (w.length >= 3) {
+                                out.add(w)
+                                count++
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return out
+    }
+
+    fun loadEnabledCustomDictWords(): HashMap<String, Int> = loadDictWordsForIds()
+
+    private fun learnedFile(): File = File(ctx.filesDir, "t9_learned.txt")
+    private fun learnedBigramsFile(): File = File(ctx.filesDir, "t9_bigrams_learned.txt")
+    private fun learnedTrigramsFile(): File = File(ctx.filesDir, "t9_trigrams_learned.txt")
+    private fun rejectedWordsFile(): File = File(ctx.filesDir, "t9_rejected.txt")
+    private fun contextImmunityFile(): File = File(ctx.filesDir, "t9_ctx_immunity.txt")
+    private fun touchCalFile(): File = File(ctx.filesDir, "t9_touch_cal.json")
+    private fun snippetsFile(): File = File(ctx.filesDir, "t9_snippets.json")
 
     fun loadLearnedWords(): HashMap<String, Int> {
         val out = HashMap<String, Int>()
         val f = learnedFile()
         if (!f.isFile) return out
         try {
-            f.forEachLine(Charsets.UTF_8) { line ->
-                val tab = line.indexOf('\t')
-                if (tab > 0) {
-                    val w = line.substring(0, tab)
-                    val c = line.substring(tab + 1).toIntOrNull() ?: 1
-                    if (w.length >= 2) out[w] = c
+            f.bufferedReader(Charsets.UTF_8).use { br ->
+                br.forEachLine { line ->
+                    val tab = line.indexOf('\t')
+                    if (tab > 0) {
+                        val w = line.substring(0, tab)
+                        val c = line.substring(tab + 1).toIntOrNull() ?: 1
+                        if (w.length >= 2) out[w] = c
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -740,19 +1078,86 @@ class Store(private val ctx: Context) {
         return out
     }
 
-    fun saveLearnedWords(map: Map<String, Int>) {
+    fun saveLearnedWords(words: Map<String, Int>) {
         try {
-            val sb = StringBuilder(map.size * 12)
-            // Keep top 12000 learned words so file stays tiny and instant
-            val entries = if (map.size > 12000) {
-                map.entries.sortedByDescending { it.value }.take(12000)
+            val trimmed = if (words.size > 12000) {
+                words.entries.sortedByDescending { it.value }.take(12000)
             } else {
-                map.entries
+                words.entries
             }
-            for ((w, c) in entries) {
-                sb.append(w).append('\t').append(c).append('\n')
+            learnedFile().bufferedWriter(Charsets.UTF_8).use { bw ->
+                for ((w, c) in trimmed) {
+                    bw.write(w); bw.write('\t'.code); bw.write(c.toString()); bw.newLine()
+                }
             }
-            learnedFile().writeText(sb.toString(), Charsets.UTF_8)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun loadLearnedBigrams(): HashMap<String, HashMap<String, Int>> {
+        val out = HashMap<String, HashMap<String, Int>>()
+        val f = learnedBigramsFile()
+        if (!f.isFile) return out
+        try {
+            f.bufferedReader(Charsets.UTF_8).use { br ->
+                br.forEachLine { line ->
+                    val t1 = line.indexOf('\t')
+                    val t2 = if (t1 > 0) line.indexOf('\t', t1 + 1) else -1
+                    if (t1 > 0 && t2 > t1 + 1) {
+                        val w1 = line.substring(0, t1)
+                        val w2 = line.substring(t1 + 1, t2)
+                        val c = line.substring(t2 + 1).toIntOrNull() ?: 1
+                        if (w1.isNotEmpty() && w2.length >= 2) {
+                            out.getOrPut(w1) { HashMap() }[w2] = c
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    fun saveLearnedBigrams(bigrams: Map<String, Map<String, Int>>) {
+        try {
+            val flat = ArrayList<Triple<String, String, Int>>()
+            for ((w1, nexts) in bigrams) {
+                for ((w2, c) in nexts) flat.add(Triple(w1, w2, c))
+            }
+            val keep = if (flat.size > 8000) flat.sortedByDescending { it.third }.take(8000) else flat
+            learnedBigramsFile().bufferedWriter(Charsets.UTF_8).use { bw ->
+                for ((w1, w2, c) in keep) {
+                    bw.write(w1); bw.write('\t'.code); bw.write(w2); bw.write('\t'.code); bw.write(c.toString()); bw.newLine()
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun loadRejectedWords(): HashSet<String> {
+        val out = HashSet<String>()
+        val f = rejectedWordsFile()
+        if (!f.isFile) return out
+        try {
+            f.bufferedReader(Charsets.UTF_8).use { br ->
+                br.forEachLine { line ->
+                    val w = line.trim()
+                    if (w.length >= 2) out.add(w)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    fun saveRejectedWords(words: Set<String>) {
+        try {
+            val keep = if (words.size > 4000) words.take(4000) else words
+            rejectedWordsFile().bufferedWriter(Charsets.UTF_8).use { bw ->
+                for (w in keep) {
+                    bw.write(w); bw.newLine()
+                }
+            }
         } catch (_: Exception) {
         }
     }
@@ -760,15 +1165,207 @@ class Store(private val ctx: Context) {
     fun learnedWordCount(): Int = loadLearnedWords().count { it.value >= 2 }
 
     fun removeLearnedWord(word: String) {
+        val low = word.trim().lowercase()
         val map = loadLearnedWords()
-        if (map.remove(word.lowercase()) != null) {
+        if (map.remove(low) != null) {
             saveLearnedWords(map)
             bumpT9Version()
         }
+        val rej = loadRejectedWords()
+        if (rej.remove(low)) saveRejectedWords(rej)
+    }
+
+    fun loadLearnedTrigrams(): HashMap<String, HashMap<String, Int>> {
+        val out = HashMap<String, HashMap<String, Int>>()
+        val f = learnedTrigramsFile()
+        if (!f.isFile) return out
+        try {
+            f.bufferedReader(Charsets.UTF_8).use { br ->
+                br.forEachLine { line ->
+                    val parts = line.split('\t')
+                    if (parts.size == 4) {
+                        val key = parts[0] + " " + parts[1]
+                        val w3 = parts[2]
+                        val c = parts[3].toIntOrNull() ?: 1
+                        if (parts[0].isNotEmpty() && parts[1].isNotEmpty() && w3.length >= 2) {
+                            out.getOrPut(key) { HashMap() }[w3] = c
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    fun saveLearnedTrigrams(trigrams: Map<String, Map<String, Int>>) {
+        try {
+            val flat = ArrayList<Triple<String, String, Int>>()
+            for ((k12, nexts) in trigrams) {
+                for ((w3, c) in nexts) flat.add(Triple(k12, w3, c))
+            }
+            val keep = if (flat.size > 6000) flat.sortedByDescending { it.third }.take(6000) else flat
+            learnedTrigramsFile().bufferedWriter(Charsets.UTF_8).use { bw ->
+                for ((k12, w3, c) in keep) {
+                    val sp = k12.indexOf(' ')
+                    if (sp <= 0) continue
+                    bw.write(k12.substring(0, sp)); bw.write('\t'.code)
+                    bw.write(k12.substring(sp + 1)); bw.write('\t'.code)
+                    bw.write(w3); bw.write('\t'.code)
+                    bw.write(c.toString()); bw.newLine()
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun loadContextImmunity(): HashSet<String> {
+        val out = HashSet<String>()
+        val f = contextImmunityFile()
+        if (!f.isFile) return out
+        try {
+            f.bufferedReader(Charsets.UTF_8).use { br ->
+                br.forEachLine { line ->
+                    val t = line.trim()
+                    if (t.contains('\t')) out.add(t)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    fun saveContextImmunity(items: Set<String>) {
+        try {
+            val keep = if (items.size > 4000) items.take(4000) else items
+            contextImmunityFile().bufferedWriter(Charsets.UTF_8).use { bw ->
+                for (s in keep) {
+                    bw.write(s); bw.newLine()
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun loadTouchCalibration(): HashMap<String, HashMap<Char, TouchCalKey>> {
+        val out = HashMap<String, HashMap<Char, TouchCalKey>>()
+        val f = touchCalFile()
+        if (!f.isFile) return out
+        try {
+            val root = JSONObject(f.readText(Charsets.UTF_8))
+            val kbIter = root.keys()
+            while (kbIter.hasNext()) {
+                val kbId = kbIter.next()
+                val kbObj = root.optJSONObject(kbId) ?: continue
+                val map = HashMap<Char, TouchCalKey>()
+                val chIter = kbObj.keys()
+                while (chIter.hasNext()) {
+                    val chStr = chIter.next()
+                    if (chStr.length != 1) continue
+                    val arr = kbObj.optJSONArray(chStr) ?: continue
+                    if (arr.length() >= 5) {
+                        map[chStr[0]] = TouchCalKey(
+                            meanDx = arr.optDouble(0, 0.0).toFloat().coerceIn(-0.08f, 0.08f),
+                            meanDy = arr.optDouble(1, 0.0).toFloat().coerceIn(-0.08f, 0.08f),
+                            varX = arr.optDouble(2, 0.0020).toFloat().coerceIn(0.0003f, 0.02f),
+                            varY = arr.optDouble(3, 0.0020).toFloat().coerceIn(0.0003f, 0.02f),
+                            count = arr.optInt(4, 0).coerceAtLeast(0)
+                        )
+                    }
+                }
+                if (map.isNotEmpty()) out[kbId] = map
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    fun saveTouchCalibration(data: Map<String, Map<Char, TouchCalKey>>) {
+        try {
+            val root = JSONObject()
+            for ((kbId, kMap) in data) {
+                if (kMap.isEmpty()) continue
+                val ko = JSONObject()
+                for ((ch, cal) in kMap) {
+                    if (cal.count <= 0) continue
+                    val arr = JSONArray()
+                    arr.put(cal.meanDx.toDouble())
+                    arr.put(cal.meanDy.toDouble())
+                    arr.put(cal.varX.toDouble())
+                    arr.put(cal.varY.toDouble())
+                    arr.put(cal.count)
+                    ko.put(ch.toString(), arr)
+                }
+                if (ko.length() > 0) root.put(kbId, ko)
+            }
+            writeTextAtomic(touchCalFile(), root.toString())
+        } catch (_: Exception) {
+        }
+    }
+
+    fun touchCalibrationSamplesCount(): Int {
+        var total = 0
+        for ((_, m) in loadTouchCalibration()) for ((_, v) in m) total += v.count
+        return total
+    }
+
+    fun clearTouchCalibration() {
+        touchCalFile().delete()
+        bumpT9Version()
+    }
+
+    fun loadSnippets(): LinkedHashMap<String, String> {
+        val out = LinkedHashMap<String, String>()
+        val f = snippetsFile()
+        if (!f.isFile) return out
+        try {
+            val obj = JSONObject(f.readText(Charsets.UTF_8))
+            val it = obj.keys()
+            while (it.hasNext()) {
+                val k = it.next().trim().lowercase()
+                val v = obj.optString(k, "").trim()
+                if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    fun saveSnippets(snippets: Map<String, String>) {
+        try {
+            val obj = JSONObject()
+            for ((k, v) in snippets) {
+                val ck = k.trim().lowercase()
+                val cv = v.trim()
+                if (ck.isNotEmpty() && cv.isNotEmpty()) obj.put(ck, cv)
+            }
+            writeTextAtomic(snippetsFile(), obj.toString())
+            bumpT9Version()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun putSnippet(trigger: String, expansion: String) {
+        val ck = trigger.trim().lowercase()
+        val cv = expansion.trim()
+        if (ck.isEmpty() || cv.isEmpty()) return
+        val map = loadSnippets()
+        map[ck] = cv
+        saveSnippets(map)
+    }
+
+    fun deleteSnippet(trigger: String) {
+        val ck = trigger.trim().lowercase()
+        val map = loadSnippets()
+        if (map.remove(ck) != null) saveSnippets(map)
     }
 
     fun clearLearnedWords() {
         learnedFile().delete()
+        learnedBigramsFile().delete()
+        learnedTrigramsFile().delete()
+        rejectedWordsFile().delete()
+        contextImmunityFile().delete()
         bumpT9Version()
     }
 
@@ -801,7 +1398,20 @@ class Store(private val ctx: Context) {
             val acso = o.optInt("acso", -1)
             val acpo = o.optInt("acpo", -1)
             val arso = o.optInt("arso", -1)
-            return Keyboard(id, name, font, lPages, syms, th, inSw, ct, cc, sle, sre, acso, acpo, arso)
+            val t9en = o.optInt("t9en", -1)
+            val t9ac = o.optInt("t9ac", -1)
+            val t9dm = o.optInt("t9dm", 0).coerceIn(0, 2)
+            val t9di = mutableListOf<String>()
+            val t9diArr = o.optJSONArray("t9di")
+            if (t9diArr != null) {
+                for (i in 0 until t9diArr.length()) {
+                    val v = t9diArr.optString(i, "")
+                    if (v.isNotEmpty()) t9di.add(v)
+                }
+            }
+            val hhmo = o.optInt("hhmo", -1).let { if (it in 0..2) it else -1 }
+            val t9uac = o.optInt("t9uac", -1)
+            return Keyboard(id, name, font, lPages, syms, th, inSw, ct, cc, sle, sre, acso, acpo, arso, t9en, t9ac, t9dm, t9di, hhmo, t9uac)
         }
         // old format (v1): grid pages
         val rows = o.getInt("rows")
@@ -873,6 +1483,16 @@ class Store(private val ctx: Context) {
         if (k.autoCapStartOverride != -1) o.put("acso", k.autoCapStartOverride)
         if (k.autoCapSentenceOverride != -1) o.put("acpo", k.autoCapSentenceOverride)
         if (k.autoReturnSymOverride != -1) o.put("arso", k.autoReturnSymOverride)
+        if (k.t9EnabledOverride != -1) o.put("t9en", k.t9EnabledOverride)
+        if (k.t9AutoCorrectOverride != -1) o.put("t9ac", k.t9AutoCorrectOverride)
+        if (k.t9DictMode != 0) o.put("t9dm", k.t9DictMode)
+        if (k.t9DictIds.isNotEmpty()) {
+            val arr = JSONArray()
+            for (did in k.t9DictIds) arr.put(did)
+            o.put("t9di", arr)
+        }
+        if (k.holdHintModeOverride != -1) o.put("hhmo", k.holdHintModeOverride)
+        if (k.t9UndoAutoCorrectOverride != -1) o.put("t9uac", k.t9UndoAutoCorrectOverride)
         return o
     }
 
@@ -1231,6 +1851,12 @@ class Store(private val ctx: Context) {
         o.put("ac", c.autoCorrect)
         o.put("lr", c.learn)
         o.put("sys", c.useSystemSpell)
+        o.put("nw", c.nextWordPredict)
+        o.put("uac", c.undoAutoCorrectOnBackspace)
+        o.put("crw", c.contextRealWord)
+        o.put("tc", c.touchCalibration)
+        o.put("lsd", c.layoutSwitchDetect)
+        o.put("ad", c.autoDiacritics)
         return o
     }
 
@@ -1240,7 +1866,13 @@ class Store(private val ctx: Context) {
             enabled = o.optBoolean("en", true),
             autoCorrect = o.optBoolean("ac", true),
             learn = o.optBoolean("lr", true),
-            useSystemSpell = o.optBoolean("sys", true)
+            useSystemSpell = o.optBoolean("sys", true),
+            nextWordPredict = o.optBoolean("nw", true),
+            undoAutoCorrectOnBackspace = o.optBoolean("uac", true),
+            contextRealWord = o.optBoolean("crw", true),
+            touchCalibration = o.optBoolean("tc", true),
+            layoutSwitchDetect = o.optBoolean("lsd", true),
+            autoDiacritics = o.optBoolean("ad", true)
         )
     }
 
@@ -1250,6 +1882,8 @@ class Store(private val ctx: Context) {
         o.put("fg", s.fg)
         o.put("size", s.size.toDouble())
         o.put("font", s.font ?: JSONObject.NULL)
+        o.put("lm", s.defaultLayoutMode)
+        o.put("ls", s.lineSpacing.toDouble())
         return o
     }
 
@@ -1266,6 +1900,9 @@ class Store(private val ctx: Context) {
         o.put("spans", n.spans)
         o.put("cs", n.customStyle)
         o.put("fid", n.folderId ?: JSONObject.NULL)
+        o.put("pm", n.pagedMode)
+        if (n.docJson.isNotEmpty()) o.put("doc", n.docJson)
+        o.put("ls", n.lineSpacing.toDouble())
         return o
     }
 
@@ -1289,7 +1926,10 @@ class Store(private val ctx: Context) {
             sz,
             o.optString("spans", "[]"),
             cs,
-            if (o.isNull("fid")) null else o.optString("fid", "").ifEmpty { null }
+            if (o.isNull("fid")) null else o.optString("fid", "").ifEmpty { null },
+            o.optBoolean("pm", false),
+            o.optString("doc", ""),
+            o.optDouble("ls", 1.15).toFloat().coerceIn(0.85f, 2.5f)
         )
     }
 
@@ -1314,6 +1954,7 @@ class Store(private val ctx: Context) {
                 o.put("fn", d.fileName)
                 o.put("cnt", d.wordCount)
                 o.put("en", d.enabled)
+                if (d.packCode != null) o.put("pc", d.packCode)
                 dictsArr.put(o)
             }
 
@@ -1390,6 +2031,49 @@ class Store(private val ctx: Context) {
                     zos.putNextEntry(ZipEntry("t9_learned.txt"))
                     lf.inputStream().use { it.copyTo(zos) }
                     zos.closeEntry()
+                }
+                val bf = learnedBigramsFile()
+                if (bf.isFile && bf.length() > 0L) {
+                    zos.putNextEntry(ZipEntry("t9_bigrams_learned.txt"))
+                    bf.inputStream().use { it.copyTo(zos) }
+                    zos.closeEntry()
+                }
+                val rf = rejectedWordsFile()
+                if (rf.isFile && rf.length() > 0L) {
+                    zos.putNextEntry(ZipEntry("t9_rejected.txt"))
+                    rf.inputStream().use { it.copyTo(zos) }
+                    zos.closeEntry()
+                }
+                val tf3 = learnedTrigramsFile()
+                if (tf3.isFile && tf3.length() > 0L) {
+                    zos.putNextEntry(ZipEntry("t9_trigrams_learned.txt"))
+                    tf3.inputStream().use { it.copyTo(zos) }
+                    zos.closeEntry()
+                }
+                val imf = contextImmunityFile()
+                if (imf.isFile && imf.length() > 0L) {
+                    zos.putNextEntry(ZipEntry("t9_ctx_immunity.txt"))
+                    imf.inputStream().use { it.copyTo(zos) }
+                    zos.closeEntry()
+                }
+                val tcf = touchCalFile()
+                if (tcf.isFile && tcf.length() > 0L) {
+                    zos.putNextEntry(ZipEntry("t9_touch_cal.json"))
+                    tcf.inputStream().use { it.copyTo(zos) }
+                    zos.closeEntry()
+                }
+                val snf = snippetsFile()
+                if (snf.isFile && snf.length() > 0L) {
+                    zos.putNextEntry(ZipEntry("t9_snippets.json"))
+                    snf.inputStream().use { it.copyTo(zos) }
+                    zos.closeEntry()
+                }
+                noteImgsDir.listFiles()?.forEach { imgFile ->
+                    if (imgFile.isFile) {
+                        zos.putNextEntry(ZipEntry("note_imgs/" + imgFile.name))
+                        imgFile.inputStream().use { it.copyTo(zos) }
+                        zos.closeEntry()
+                    }
                 }
             }
             true
@@ -1573,7 +2257,9 @@ class Store(private val ctx: Context) {
                     bg = nsObj.optInt("bg", 0xFFFFF8E7.toInt()),
                     fg = nsObj.optInt("fg", 0xFF1B1B1B.toInt()),
                     size = nsObj.optDouble("size", 22.0).toFloat(),
-                    font = resolveFont(rawFont)
+                    font = resolveFont(rawFont),
+                    defaultLayoutMode = nsObj.optInt("lm", 2).coerceIn(0, 2),
+                    lineSpacing = nsObj.optDouble("ls", 1.15).toFloat().coerceIn(0.85f, 2.5f)
                 )
                 saveGlobalNoteStyle(ns)
             }
@@ -1645,7 +2331,8 @@ class Store(private val ctx: Context) {
                                 name = o.optString("name", tr("Словарь")),
                                 fileName = saveFn,
                                 wordCount = o.optInt("cnt", 0),
-                                enabled = o.optBoolean("en", true)
+                                enabled = o.optBoolean("en", true),
+                                packCode = if (o.isNull("pc")) null else o.optString("pc", "").ifEmpty { null }
                             )
                         )
                         existingIds.add(id)
@@ -1675,6 +2362,42 @@ class Store(private val ctx: Context) {
                 }
             } else if (replaceExisting) {
                 learnedFile().delete()
+            }
+            val bigramBytes = entries["t9_bigrams_learned.txt"]
+            if (bigramBytes != null) {
+                learnedBigramsFile().writeBytes(bigramBytes)
+            } else if (replaceExisting) {
+                learnedBigramsFile().delete()
+            }
+            val rejBytes = entries["t9_rejected.txt"]
+            if (rejBytes != null) {
+                rejectedWordsFile().writeBytes(rejBytes)
+            } else if (replaceExisting) {
+                rejectedWordsFile().delete()
+            }
+            val triBytes = entries["t9_trigrams_learned.txt"]
+            if (triBytes != null) {
+                learnedTrigramsFile().writeBytes(triBytes)
+            } else if (replaceExisting) {
+                learnedTrigramsFile().delete()
+            }
+            val immBytes = entries["t9_ctx_immunity.txt"]
+            if (immBytes != null) {
+                contextImmunityFile().writeBytes(immBytes)
+            } else if (replaceExisting) {
+                contextImmunityFile().delete()
+            }
+            val calBytes = entries["t9_touch_cal.json"]
+            if (calBytes != null) {
+                touchCalFile().writeBytes(calBytes)
+            } else if (replaceExisting) {
+                touchCalFile().delete()
+            }
+            val snipBytes = entries["t9_snippets.json"]
+            if (snipBytes != null) {
+                snippetsFile().writeBytes(snipBytes)
+            } else if (replaceExisting) {
+                snippetsFile().delete()
             }
 
             // 6b. Note folders
@@ -1743,11 +2466,81 @@ class Store(private val ctx: Context) {
                 }
             }
 
-            cache.clear()
-            bgCache.clear()
+            if (replaceExisting) {
+                noteImgsDir.listFiles()?.forEach { it.delete() }
+            }
+            for ((k, data) in entries) {
+                if (k.startsWith("note_imgs/")) {
+                    val fn = k.substringAfter("note_imgs/").substringAfterLast('/')
+                    if (fn.isNotEmpty() && !fn.contains("..")) {
+                        File(noteImgsDir, fn).writeBytes(data)
+                    }
+                }
+            }
+
+            synchronized(cacheLock) { cache.clear(); dictScriptCache.clear() }
+            bgCache.evictAll()
+            noteImgCache.evictAll()
             bumpT9Version()
             BackupImportResult(importedKbs.size, fontsCount, dictsImported, notesImported, replaceExisting)
         } catch (e: Exception) {
+            null
+        }
+    }
+
+    // ---------- note images ----------
+    fun noteImageFile(name: String): File = File(noteImgsDir, name)
+
+    fun noteImageBitmap(name: String?): Bitmap? {
+        if (name.isNullOrEmpty()) return null
+        noteImgCache.get(name)?.let { if (!it.isRecycled) return it }
+        val f = File(noteImgsDir, name)
+        val bmp = decodeFileBounded(f, maxSide = 1440, allowRgb565 = true) ?: return null
+        noteImgCache.put(name, bmp)
+        return bmp
+    }
+
+    fun importNoteImage(uri: Uri): String? {
+        return try {
+            val bytes = ctx.contentResolver.openInputStream(uri)?.use { readBounded(it, 20 * 1024 * 1024) }
+                ?: return null
+            if (bytes.isEmpty()) return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            var sample = 1
+            while (bounds.outWidth / sample > 1600 || bounds.outHeight / sample > 1600) sample *= 2
+            val dec = BitmapFactory.Options().apply { inSampleSize = sample }
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, dec) ?: return null
+
+            val maxSide = 1600
+            val finalBmp = if (decoded.width > maxSide || decoded.height > maxSide) {
+                val scale = maxSide.toFloat() / maxOf(decoded.width, decoded.height).toFloat()
+                val nw = maxOf(1, (decoded.width * scale).toInt())
+                val nh = maxOf(1, (decoded.height * scale).toInt())
+                Bitmap.createScaledBitmap(decoded, nw, nh, true).also {
+                    if (it !== decoded) decoded.recycle()
+                }
+            } else {
+                decoded
+            }
+
+            val isPng = (ctx.contentResolver.getType(uri)?.contains("png", ignoreCase = true) == true) && finalBmp.hasAlpha()
+            val ext = if (isPng) "png" else "jpg"
+            val name = "img_${UUID.randomUUID().toString().take(12)}.$ext"
+            val outFile = File(noteImgsDir, name)
+            outFile.outputStream().use { os ->
+                if (isPng) {
+                    finalBmp.compress(Bitmap.CompressFormat.PNG, 100, os)
+                } else {
+                    finalBmp.compress(Bitmap.CompressFormat.JPEG, 88, os)
+                }
+            }
+            noteImgCache.put(name, finalBmp)
+            name
+        } catch (_: Throwable) {
+            trimMemory(aggressive = true)
             null
         }
     }
@@ -1763,7 +2556,9 @@ class Store(private val ctx: Context) {
                 bg = o.optInt("bg", 0xFFFFF8E7.toInt()),
                 fg = o.optInt("fg", 0xFF1B1B1B.toInt()),
                 size = o.optDouble("size", 22.0).toFloat(),
-                font = validFont
+                font = validFont,
+                defaultLayoutMode = o.optInt("lm", 2).coerceIn(0, 2),
+                lineSpacing = o.optDouble("ls", 1.15).toFloat().coerceIn(0.85f, 2.5f)
             )
         } catch (e: Exception) {
             NoteStyle()
@@ -1776,6 +2571,8 @@ class Store(private val ctx: Context) {
         o.put("fg", s.fg)
         o.put("size", s.size.toDouble())
         o.put("font", s.font ?: JSONObject.NULL)
+        o.put("lm", s.defaultLayoutMode)
+        o.put("ls", s.lineSpacing.toDouble())
         prefs.edit().putString("global_note_style", o.toString()).apply()
     }
 
@@ -1790,6 +2587,7 @@ class Store(private val ctx: Context) {
             n.fg = s.fg
             n.size = s.size
             n.font = s.font
+            n.lineSpacing = s.lineSpacing
         }
         writeNotes(list)
     }
@@ -1978,6 +2776,32 @@ class Store(private val ctx: Context) {
         val i = list.indexOfFirst { it.id == n.id }
         if (i >= 0) list[i] = n else list.add(n)
         writeNotes(list)
+    }
+
+    fun duplicateNote(source: Note): Note {
+        val copyTitle = if (source.title.isNotBlank()) {
+            tr("{0} (копия)", source.title.trim())
+        } else {
+            tr("Копия заметки")
+        }
+        val dup = Note(
+            id = UUID.randomUUID().toString(),
+            title = copyTitle,
+            text = source.text,
+            font = source.font,
+            time = System.currentTimeMillis(),
+            bg = source.bg,
+            fg = source.fg,
+            size = source.size,
+            spans = source.spans,
+            customStyle = source.customStyle,
+            folderId = source.folderId,
+            pagedMode = source.pagedMode,
+            docJson = source.docJson,
+            lineSpacing = source.lineSpacing
+        )
+        saveNote(dup)
+        return dup
     }
 
     fun deleteNote(id: String) {
