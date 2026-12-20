@@ -12,7 +12,7 @@
 
 </div>
 
-**Key Maker** is a highly customizable, lightweight Android keyboard and rich note-taking application built in Kotlin. Designed for linguists, conlangers, multilingual typists, and power users, it lets you create completely custom keyboard layouts with `.ttf`/`.otf` fonts, type across multiple languages with an ultra-fast T9 predictive engine, manage a smart clipboard, search emojis in 16 languages, edit styled notes, and translate text in real time using Gemini AI right inside the keyboard.
+**Key Maker** is a highly customizable, lightweight Android keyboard and rich note-taking application built in Kotlin. Designed for linguists, conlangers, multilingual typists, and power users, it lets you create completely custom keyboard layouts with `.ttf`/`.otf` fonts, type across multiple languages with an ultra-fast T9 predictive engine, manage a smart clipboard, edit styled notes, and translate text in real time using Gemini AI right inside the keyboard.
 
 ---
 
