@@ -175,6 +175,12 @@ class MainActivity : Activity() {
 
     private fun handleIncomingIntent(i: Intent?) {
         if (i == null) return
+        if (i.getBooleanExtra("openTranslatorSettings", false)) {
+            i.removeExtra("openTranslatorSettings")
+            show(3)
+            openGeminiTranslatorSettingsDialog()
+            return
+        }
         val uri: Uri? = when (i.action) {
             Intent.ACTION_VIEW -> i.data
             Intent.ACTION_SEND -> {
@@ -585,6 +591,11 @@ class MainActivity : Activity() {
             items = listOf(
                 SheetItem("✎", C.BLUE, tr("Редактировать клавиатуру"), tr("Клавиши, цвета, размеры и поведение")) {
                     openEditor(k.id)
+                },
+                SheetItem("⧉", C.PURPLE, tr("Копировать"), tr("Создать копию этой клавиатуры в списке")) {
+                    store.duplicateKeyboard(k)
+                    toast(tr("Создана копия клавиатуры"))
+                    show(0)
                 },
                 SheetItem("⬆", C.CYAN, tr("Экспортировать (.kmkb)"), tr("Поделиться или сохранить файл клавиатуры")) {
                     exportKeyboardDialog(k)
@@ -1981,6 +1992,20 @@ class MainActivity : Activity() {
             ) {
                 startActivity(Intent(this@MainActivity, T9SettingsActivity::class.java))
             })
+            addView(groupDivider())
+            val hasGemKey = store.geminiApiKey().isNotEmpty()
+            val trSub = if (hasGemKey) {
+                tr("Подключён · {0}", store.geminiModel())
+            } else {
+                tr("Укажите API-ключ Gemini для нейроперевода в клавиатуре")
+            }
+            addView(navRow(
+                "文A", C.CYAN,
+                tr("Переводчик в клавиатуре (Gemini AI)"),
+                trSub
+            ) {
+                openGeminiTranslatorSettingsDialog()
+            })
         }, lp(top = 6))
 
         // 3. Notes
@@ -2094,6 +2119,230 @@ class MainActivity : Activity() {
                     show(tab)
                 },
                 SheetAction(tr("Отмена"), outline = true)
+            ),
+            scrollableBody = true
+        )
+    }
+
+    private fun openGeminiTranslatorSettingsDialog() {
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+
+        val curKey = store.geminiApiKey()
+        val curModel = store.geminiModel()
+
+        col.addView(
+            label(
+                tr("Нейропереводчик работает прямо в верхней панели клавиатуры (кнопка «文A») на 200+ языках через Gemini API."),
+                12.5f,
+                C.MUTED
+            ),
+            lp()
+        )
+
+        col.addView(label(tr("API-ключ Gemini"), 13f, C.BLUE, true), lp(top = 12))
+        val keyEt = input(tr("Вставьте ключ (AIza…)"), curKey)
+        keyEt.setSingleLine(true)
+        col.addView(keyEt, lp(top = 4))
+
+        col.addView(
+            softButton("🌐  " + tr("Получить бесплатный ключ (AI Studio)"), C.CYAN) {
+                openAiStudioUrl()
+            },
+            lp(top = 8)
+        )
+        col.addView(
+            outlineButton("❓  " + tr("Как получить и активировать ключ?"), C.BORDER, C.TEXT) {
+                openGeminiSetupGuideDialog()
+            },
+            lp(top = 6)
+        )
+
+        col.addView(label(tr("Модель Gemini (авто-обновление)"), 13f, C.PURPLE, true), lp(top = 12))
+        val modelEt = input(GeminiTranslator.DEFAULT_MODEL, curModel)
+        modelEt.setSingleLine(true)
+
+        val presetHost = FrameLayout(this)
+        val modelDescTv = label("", 11.5f, C.MUTED)
+        fun renderModelPresets() {
+            presetHost.removeAllViews()
+            val curM = modelEt.text.toString().trim()
+            val selIdx = GeminiTranslator.MODEL_PRESETS.indexOfFirst { it.first == curM }
+            presetHost.addView(
+                segmentedControl(
+                    listOf("Flash-Lite", "Flash", "Pro"),
+                    selIdx,
+                    C.PURPLE
+                ) { idx ->
+                    modelEt.setText(GeminiTranslator.MODEL_PRESETS[idx].first)
+                    modelEt.setSelection(modelEt.text.length)
+                    renderModelPresets()
+                },
+                FrameLayout.LayoutParams(MATCH, WRAP)
+            )
+            modelDescTv.text = when (selIdx) {
+                0 -> tr("Flash-Lite — самая быстрая, оптимальна для печати (всегда последняя версия).")
+                1 -> tr("Flash — баланс скорости и точности перевода (всегда последняя версия).")
+                2 -> tr("Pro — максимальное качество для сложных текстов (всегда последняя версия).")
+                else -> tr("Указана своя модель вручную.")
+            }
+        }
+        renderModelPresets()
+        col.addView(presetHost, lp(top = 6))
+        col.addView(modelDescTv, lp(top = 5))
+        col.addView(modelEt, lp(top = 6))
+
+        val statusTv = label("", 12.5f, C.MUTED, true)
+        statusTv.visibility = View.GONE
+        col.addView(statusTv, lp(top = 8))
+
+        val testBtn = outlineButton("⚡  " + tr("Проверить подключение"), C.BORDER, C.TEXT) {
+            val k = keyEt.text.toString().trim()
+            val m = modelEt.text.toString().trim().ifEmpty { GeminiTranslator.DEFAULT_MODEL }
+            if (k.isEmpty()) {
+                statusTv.visibility = View.VISIBLE
+                statusTv.setTextColor(C.RED)
+                statusTv.text = tr("Сначала вставьте API-ключ Gemini")
+                return@outlineButton
+            }
+            statusTv.visibility = View.VISIBLE
+            statusTv.setTextColor(C.BLUE)
+            statusTv.text = tr("Проверяем подключение к Gemini…")
+            bgExecutor.execute {
+                val res = GeminiTranslator.translate(k, m, "Hello, world!", "en", "ru")
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (res.text != null) {
+                        statusTv.setTextColor(C.GREEN)
+                        statusTv.text = "✓ " + tr("Работает! Пример: {0}", res.text)
+                    } else {
+                        statusTv.setTextColor(C.RED)
+                        statusTv.text = "✕ " + (res.error ?: tr("Ошибка подключения"))
+                    }
+                }
+            }
+        }
+        col.addView(testBtn, lp(top = 8))
+
+        showBottomSheet(
+            title = tr("Переводчик (Gemini AI)"),
+            bodyView = col,
+            actions = listOf(
+                SheetAction(tr("Отмена"), outline = true),
+                SheetAction(tr("Сохранить"), C.BLUE) {
+                    store.setGeminiApiKey(keyEt.text.toString().trim())
+                    store.setGeminiModel(modelEt.text.toString().trim())
+                    toast(tr("Настройки переводчика сохранены"))
+                    show(tab)
+                }
+            ),
+            scrollableBody = true,
+            showKeyboard = curKey.isEmpty()
+        )
+    }
+
+    private fun openAiStudioUrl() {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
+        } catch (_: Exception) {
+            toast("https://aistudio.google.com/apikey")
+        }
+    }
+
+    private fun openGeminiSetupGuideDialog() {
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+
+        col.addView(
+            label(
+                tr("Чтобы нейропереводчик заработал в клавиатуре, нужно один раз получить бесплатный личный API-ключ Google AI Studio:"),
+                12.5f,
+                C.MUTED
+            ),
+            lp()
+        )
+
+        val steps = listOf(
+            Triple(
+                "1",
+                tr("Откройте Google AI Studio"),
+                tr("Нажмите кнопку «Открыть Google AI Studio» ниже и войдите в свой аккаунт Google.")
+            ),
+            Triple(
+                "2",
+                tr("Создайте API-ключ"),
+                tr("Нажмите «Create API key» (Создать ключ API), выберите проект или создайте новый и подтвердите.")
+            ),
+            Triple(
+                "3",
+                tr("Скопируйте ключ"),
+                tr("Скопируйте сгенерированную строку (она начинается с «AIza…»). Храните ключ в секрете и никому его не отправляйте.")
+            ),
+            Triple(
+                "4",
+                tr("Вставьте ключ и проверьте"),
+                tr("Вернитесь в настройки Key Maker, вставьте ключ в поле «API-ключ Gemini», нажмите «Проверить подключение» и затем «Сохранить».")
+            ),
+            Triple(
+                "5",
+                tr("Пользуйтесь в любой программе"),
+                tr("Откройте любой чат или заметку, нажмите кнопку «文A» на верхней панели клавиатуры, выберите языки и начните печатать — перевод сразу появится в тексте.")
+            )
+        )
+
+        val stepsCard = settingsGroup {
+            steps.forEachIndexed { idx, (num, titleTxt, descTxt) ->
+                if (idx > 0) addView(groupDivider())
+                val row = LinearLayout(this@MainActivity)
+                row.orientation = LinearLayout.HORIZONTAL
+                row.gravity = Gravity.TOP
+                row.setPadding(dp(12), dp(10), dp(12), dp(10))
+
+                val badge = TextView(this@MainActivity)
+                badge.text = num
+                badge.textSize = 13f
+                badge.setTypeface(null, Typeface.BOLD)
+                badge.gravity = Gravity.CENTER
+                badge.setTextColor(contrast(C.BLUE))
+                badge.background = rounded(C.BLUE, 13)
+                row.addView(badge, LinearLayout.LayoutParams(dp(26), dp(26)).apply {
+                    rightMargin = dp(10)
+                    topMargin = dp(1)
+                })
+
+                val textCol = LinearLayout(this@MainActivity)
+                textCol.orientation = LinearLayout.VERTICAL
+                textCol.addView(label(titleTxt, 14f, C.TEXT, true))
+                textCol.addView(label(descTxt, 12f, C.MUTED), lp(top = 2))
+                row.addView(textCol, lp(0, WRAP, 1f))
+                addView(row, lp())
+            }
+        }
+        col.addView(stepsCard, lp(top = 10))
+
+        val tipBox = LinearLayout(this)
+        tipBox.orientation = LinearLayout.VERTICAL
+        tipBox.setPadding(dp(12), dp(10), dp(12), dp(10))
+        tipBox.background = roundedStroke(blendColor(C.SURFACE, C.PURPLE, if (C.dark) 0.16f else 0.08f), withAlpha(C.PURPLE, 40), 14, 1)
+        tipBox.addView(label("💡  " + tr("Какую модель выбрать?"), 13f, C.PURPLE, true))
+        tipBox.addView(
+            label(
+                tr("Рекомендуем оставить Flash-Lite — она отвечает быстрее всего и имеет самый большой бесплатный лимит. Все три кнопки автоматически используют последние версии моделей, менять их вручную не придётся."),
+                12f,
+                C.MUTED
+            ),
+            lp(top = 4)
+        )
+        col.addView(tipBox, lp(top = 10))
+
+        showBottomSheet(
+            title = tr("Как подключить переводчик"),
+            bodyView = col,
+            actions = listOf(
+                SheetAction("🌐 " + tr("Открыть AI Studio"), C.CYAN, soft = true) {
+                    openAiStudioUrl()
+                },
+                SheetAction(tr("Понятно"), C.BLUE)
             ),
             scrollableBody = true
         )

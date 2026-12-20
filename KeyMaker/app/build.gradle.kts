@@ -11,8 +11,8 @@ android {
         applicationId = "app.keymaker"
         minSdk = 24
         targetSdk = 34
-        versionCode = 40
-        versionName = "5.8"
+        versionCode = 48
+        versionName = "6.6"
     }
     buildTypes {
         release { isMinifyEnabled = false }

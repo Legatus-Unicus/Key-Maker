@@ -19,7 +19,6 @@ class T9Result(
     val autoCorrect: String? = null,
     val literalTyped: String? = null,
     val replacePrevWord: String? = null,
-    val layoutFix: String? = null,
     val isSnippet: Boolean = false
 )
 
@@ -39,7 +38,6 @@ class T9Engine(private val ctx: Context, private val store: Store) {
     private val rejectedWords = HashSet<String>()
     private val contextImmunity = HashSet<String>()
     private val touchCalByKb = HashMap<String, HashMap<Char, TouchCalKey>>()
-    private val snippets = LinkedHashMap<String, String>()
 
     private var learnedDirty = false
     private var bigramsDirty = false
@@ -58,7 +56,6 @@ class T9Engine(private val ctx: Context, private val store: Store) {
     private val keyCoords = HashMap<Char, Pair<Float, Float>>()
     private val exactKeyCenters = HashMap<Char, Pair<Float, Float>>()
     private val nearMap = HashMap<Char, HashSet<Char>>()
-    private val crossLayoutMaps = ArrayList<HashMap<Char, Char>>()
 
     private class SeenBuf {
         var arr = IntArray(0)
@@ -124,6 +121,20 @@ class T9Engine(private val ctx: Context, private val store: Store) {
             "ingen", "ungen", "ieren", "tions", "ments", "ness", "ment", "tion", "able", "ible",
             "lich", "isch", "heit", "keit", "ing", "ied", "ies", "ers", "est", "ern", "ten",
             "end", "ung", "ed", "er", "es", "en", "em", "st", "te", "ly", "al", "s", "e", "n", "t"
+        )
+        // Single-letter standalone words (split into two groups: pronoun/conjunction vs prefix-like prepositions)
+        private val SINGLE_LETTER_STRONG = hashSetOf("я", "и", "а", "і", "й", "є", "i", "a")
+        private val SINGLE_LETTER_PREP = hashSetOf("в", "к", "с", "у", "о", "з", "o", "y", "e", "u", "w", "z")
+        private val SINGLE_LETTER_RIGHT = hashSetOf("я", "а", "и", "i", "a")
+        // Non-standalone prefixes that should NEVER be torn off as a separate left word
+        private val PURE_PREFIXES = hashSetOf(
+            "пере", "при", "раз", "рас", "воз", "вос", "вы", "пред", "сверх", "бес", "низ", "нис", "через", "чрез",
+            "un", "dis", "pre", "sub", "mis", "non", "ver", "vor", "be", "ge", "er", "ent", "emp", "zer", "re", "co", "de"
+        )
+        // Words that are BOTH real standalone words AND very frequent prefixes (require strong evidence to split!)
+        private val PREFIX_LIKE_WORDS = hashSetOf(
+            "по", "на", "за", "от", "до", "об", "из", "со", "во", "ко", "под", "над", "про", "без", "ни", "не", "до",
+            "in", "on", "to", "up", "at", "by", "of", "an", "ab", "am", "im", "um", "zu", "ein", "aus", "auf", "mit", "bei"
         )
 
         private fun hash64(s: String): Long {
@@ -299,7 +310,10 @@ class T9Engine(private val ctx: Context, private val store: Store) {
         val tailDel1: DeleteIndex,
         val ruStems: HashSet<String>,
         val latStems: HashSet<String>,
-        val crossLayoutWords: HashSet<String>
+        val freqP10: Int,
+        val freqP20: Int,
+        val freqP35: Int,
+        val freqP50: Int
     )
 
     init {
@@ -389,8 +403,6 @@ class T9Engine(private val ctx: Context, private val store: Store) {
                 contextImmunity.addAll(store.loadContextImmunity())
                 touchCalByKb.clear()
                 touchCalByKb.putAll(store.loadTouchCalibration())
-                snippets.clear()
-                snippets.putAll(store.loadSnippets())
                 learnedLoaded = true
                 learnedDirty = false
                 bigramsDirty = false
@@ -413,7 +425,6 @@ class T9Engine(private val ctx: Context, private val store: Store) {
 
         val merged = HashMap<String, Int>(65536)
         val authSet = HashSet<String>(65536)
-        val crossWords = HashSet<String>(16384)
 
         val custom = when (activeDictMode) {
             1 -> store.loadDictWordsForIds(onlyUserCustom = true)
@@ -425,10 +436,7 @@ class T9Engine(private val ctx: Context, private val store: Store) {
             for ((w, f) in baseWords) {
                 if (filterByScript) {
                     val wm = Store.scriptMaskForWord(w)
-                    if (wm != 0 && (wm and scriptMask) == 0) {
-                        if (f >= 70 && w.length >= 3) crossWords.add(w)
-                        continue
-                    }
+                    if (wm != 0 && (wm and scriptMask) == 0) continue
                 }
                 merged[w] = f
                 authSet.add(w)
@@ -457,11 +465,7 @@ class T9Engine(private val ctx: Context, private val store: Store) {
             }
         }
 
-        if (filterByScript) {
-            crossWords.addAll(store.loadCrossLayoutExactWords(excludeScriptMask = scriptMask, maxPerDict = if (lowMemDevice) 5000 else 9000))
-        }
-
-        val snap = buildSnapshot(merged, authSet, crossWords)
+        val snap = buildSnapshot(merged, authSet)
         synchronized(sharedLock) {
             val maxSnapshots = if (lowMemDevice) 1 else 2
             while (snapshotCache.size >= maxSnapshots) {
@@ -477,8 +481,7 @@ class T9Engine(private val ctx: Context, private val store: Store) {
 
     private fun buildSnapshot(
         merged: HashMap<String, Int>,
-        authSet: HashSet<String>,
-        crossLayoutWords: HashSet<String>
+        authSet: HashSet<String>
     ): IndexSnapshot {
         val entries = merged.entries.sortedByDescending { it.value }
         val n = entries.size
@@ -563,6 +566,9 @@ class T9Engine(private val ctx: Context, private val store: Store) {
         val del2 = buildDeleteIndexPrimitive(d2Edges, 10)
         val tailDel1 = buildDeleteIndexPrimitive(tailEdges, 12)
 
+        fun pctFreq(p: Float): Int =
+            if (n == 0) 0 else freqs[((n - 1) * p).toInt().coerceIn(0, n - 1)]
+
         return IndexSnapshot(
             words = words,
             freqs = freqs,
@@ -575,7 +581,10 @@ class T9Engine(private val ctx: Context, private val store: Store) {
             tailDel1 = tailDel1,
             ruStems = ruStems,
             latStems = latStems,
-            crossLayoutWords = crossLayoutWords
+            freqP10 = pctFreq(0.10f),
+            freqP20 = pctFreq(0.20f),
+            freqP35 = pctFreq(0.35f),
+            freqP50 = pctFreq(0.50f)
         )
     }
 
@@ -809,7 +818,6 @@ class T9Engine(private val ctx: Context, private val store: Store) {
             keyCoords.clear()
             exactKeyCenters.clear()
             nearMap.clear()
-            crossLayoutMaps.clear()
 
             activeKbId = kb?.id ?: ""
             activeDictMode = kb?.t9DictMode ?: 0
@@ -891,87 +899,8 @@ class T9Engine(private val ctx: Context, private val store: Store) {
             } else {
                 seedStandardAdjacency()
             }
-            buildCrossLayoutMaps(kb)
         }
         ensureLoaded()
-    }
-
-    private fun extractKeyPositions(kb: Keyboard): List<Triple<Char, Float, Float>> {
-        val out = ArrayList<Triple<Char, Float, Float>>(40)
-        val p0 = kb.letterPages.firstOrNull() ?: return out
-        val charRows = p0.rows.filter { row ->
-            row.none { it.lower == "{SPACE}" || it.lower == "{ENTER}" } &&
-                row.any { it.lower.length == 1 && !Keyboard.isSpecial(it.lower) && it.lower[0].isLetter() }
-        }
-        val totalRows = maxOf(1, charRows.size)
-        val pageUnits = maxOf(1f, charRows.maxOfOrNull { r -> r.sumOf { it.weight.toDouble() }.toFloat() } ?: 10f)
-        for ((ri, row) in charRows.withIndex()) {
-            val rowSum = row.sumOf { it.weight.toDouble() }.toFloat()
-            var x = ((pageUnits - rowSum).coerceAtLeast(0f)) / 2f
-            val ny = (ri + 0.5f) / totalRows.toFloat()
-            for (k in row) {
-                val nx = (x + k.weight / 2f) / pageUnits
-                x += k.weight
-                if (k.lower.length == 1 && !Keyboard.isSpecial(k.lower)) {
-                    val ch = k.lower[0].lowercaseChar()
-                    if (ch.isLetter() || ch in ".,;:'[]`") {
-                        out.add(Triple(ch, nx, ny))
-                    }
-                }
-            }
-        }
-        return out
-    }
-
-    private fun buildCrossLayoutMaps(activeKb: Keyboard) {
-        crossLayoutMaps.clear()
-        val activePos = extractKeyPositions(activeKb)
-        if (activePos.size < 15) return
-
-        val others = try {
-            store.keyboards().filter { it.id != activeKb.id && it.inSwitcher }
-        } catch (_: Exception) {
-            emptyList()
-        }
-
-        for (other in others) {
-            val otherPos = extractKeyPositions(other)
-            if (otherPos.size < 15) continue
-            val map = HashMap<Char, Char>(48)
-            var diffCount = 0
-            for ((ch, ax, ay) in activePos) {
-                var bestCh: Char? = null
-                var bestD = 0.018f
-                for ((och, ox, oy) in otherPos) {
-                    val dx = ax - ox
-                    val dy = ay - oy
-                    val d2 = dx * dx + dy * dy
-                    if (d2 < bestD) {
-                        bestD = d2
-                        bestCh = och
-                    }
-                }
-                if (bestCh != null) {
-                    map[ch] = bestCh
-                    if (bestCh != ch) diffCount++
-                }
-            }
-            if (diffCount >= 10) crossLayoutMaps.add(map)
-        }
-
-        val en = "qwertyuiop[]asdfghjkl;'zxcvbnm,."
-        val ru = "йцукенгшщзхъфывапролджэячсмитьбю"
-        val hasCyr = activePos.any { it.first in 'а'..'я' }
-        val hasLat = activePos.any { it.first in 'a'..'z' }
-        if (hasLat && !hasCyr) {
-            val m = HashMap<Char, Char>(36)
-            for (i in en.indices) m[en[i]] = ru[i]
-            crossLayoutMaps.add(m)
-        } else if (hasCyr && !hasLat) {
-            val m = HashMap<Char, Char>(36)
-            for (i in ru.indices) m[ru[i]] = en[i]
-            crossLayoutMaps.add(m)
-        }
     }
 
     fun updateExactKeyCenters(centers: Map<Char, Pair<Float, Float>>) {
@@ -1029,6 +958,21 @@ class T9Engine(private val ctx: Context, private val store: Store) {
         }
         val raw = beforeCursor.substring(i)
         return raw.trim('-', '\'', '’')
+    }
+
+    /**
+     * Extracts the raw trailing non-whitespace token before cursor so snippets with symbols/digits
+     * (like "@@", "/ok", "!mail", "11", "спс") work reliably in both abc and ?123 modes.
+     */
+    fun extractTrailingToken(beforeCursor: String): String {
+        if (beforeCursor.isEmpty()) return ""
+        var i = beforeCursor.length
+        while (i > 0) {
+            val cp = beforeCursor.codePointBefore(i)
+            if (Character.isWhitespace(cp)) break
+            i -= Character.charCount(cp)
+        }
+        return beforeCursor.substring(i)
     }
 
     fun extractPreviousWord(beforeCursor: String): String =
@@ -1577,33 +1521,128 @@ class T9Engine(private val ctx: Context, private val store: Store) {
         return out
     }
 
-    private fun findMissedSpaceSplit(low: String, snap: IndexSnapshot): Pair<String, Float>? {
+    private class SplitCandidate(
+        val text: String,
+        val score: Float,
+        val highConfidence: Boolean
+    )
+
+    /**
+     * Precision missed-space splitter:
+     * - Scale-invariant across both built-in base dict and 50k frequency packs (uses dictionary percentiles).
+     * - Prevents false splits of prefixed words (по-, на-, за-, пере-, при-, раз-, un-, ver-, etc.).
+     * - Reliably splits real concatenated pairs ("дваслова" -> "два слова", "незнаю" -> "не знаю",
+     *   "ядумаю" -> "я думаю", "какдела" -> "как дела", "ещераз" -> "ещё раз", "helloworld" -> "hello world").
+     */
+    private fun findMissedSpaceSplit(low: String, prev1Low: String, snap: IndexSnapshot): SplitCandidate? {
         val len = low.length
-        if (len < 4 || len > 24) return null
-        var bestPair: String? = null
-        var bestScore = Float.NEGATIVE_INFINITY
-        for (cut in 1 until len) {
-            val left = low.substring(0, cut)
-            val right = low.substring(cut)
-            val idL = snap.exactMap[left]
-            val idR = snap.exactMap[right]
-            val fL = when {
-                idL != null -> snap.freqs[idL]
-                left.length == 1 && left in setOf("в", "к", "с", "у", "о", "и", "а", "я", "i", "a") -> 240
-                else -> 0
+        if (len < 4 || len > 26) return null
+
+        val p10 = snap.freqP10.coerceAtLeast(1)
+        val p20 = snap.freqP20.coerceAtLeast(1)
+        val p35 = snap.freqP35.coerceAtLeast(1)
+        val p50 = snap.freqP50.coerceAtLeast(1)
+
+        fun resolvePart(part: String, allowSingleLeft: Boolean, allowSingleRight: Boolean): Pair<String, Int>? {
+            if (part.length == 1) {
+                if (allowSingleLeft && (part in SINGLE_LETTER_STRONG || part in SINGLE_LETTER_PREP)) {
+                    return part to p10
+                }
+                if (allowSingleRight && part in SINGLE_LETTER_RIGHT) {
+                    return part to p10
+                }
+                return null
             }
-            val fR = idR?.let { snap.freqs[it] } ?: 0
-            if (fL >= 80 && fR >= 80) {
-                val bi = bigramWeight(left, right)
-                val sc = ln((fL + 1).toDouble()).toFloat() + ln((fR + 1).toDouble()).toFloat() +
-                    if (bi > 0) ln((bi + 1).toDouble()).toFloat() * 1.1f else 0f
-                if (sc > bestScore) {
-                    bestScore = sc
-                    bestPair = "$left $right"
+            val exactId = snap.exactMap[part]
+            if (exactId != null && snap.authoritative[exactId]) {
+                return snap.words[exactId] to snap.freqs[exactId]
+            }
+            // Allow diacritic-stripped match (e.g. "ещераз" -> "ещё раз")
+            val stripped = stripDiacriticsAndPunct(part)
+            val sIds = snap.strippedMap[stripped]
+            if (sIds != null) {
+                for (sid in sIds) {
+                    if (snap.authoritative[sid]) {
+                        return snap.words[sid] to snap.freqs[sid]
+                    }
                 }
             }
+            return null
         }
-        return if (bestPair != null) bestPair to bestScore else null
+
+        var best: SplitCandidate? = null
+        for (cut in 1 until len) {
+            val rawL = low.substring(0, cut)
+            val rawR = low.substring(cut)
+            if (rawL in PURE_PREFIXES) continue
+
+            val resL = resolvePart(rawL, allowSingleLeft = true, allowSingleRight = false) ?: continue
+            val resR = resolvePart(rawR, allowSingleLeft = false, allowSingleRight = true) ?: continue
+            val (wL, fL) = resL
+            val (wR, fR) = resR
+
+            val bi = bigramWeight(wL, wR)
+            val prevBi = if (prev1Low.isNotEmpty()) bigramWeight(prev1Low, wL) else 0
+            val gramLR = grammarAgreementScore(wL, wR)
+            val hasStrongBigram = bi >= 80
+            val hasAnyBigram = bi > 0
+
+            // Strict guardrails against false splits of real/prefixed words:
+            var highConf = false
+            when {
+                // Case 1: Single-letter right word (e.g. "ктоя" -> "кто я"): ONLY with proven bigram!
+                rawR.length == 1 -> {
+                    if (!hasAnyBigram || fL < p20) continue
+                    highConf = hasStrongBigram
+                }
+                // Case 2: Single-letter left word
+                rawL.length == 1 -> {
+                    if (rawR.length < 3) continue
+                    if (rawL in SINGLE_LETTER_PREP) {
+                        // Prepositions like в/с/к/о/у are also common Russian prefixes -> demand bigram OR top-10% noun/pronoun!
+                        if (!hasAnyBigram && fR < p10) continue
+                        highConf = hasStrongBigram || (fR >= p10 && gramLR >= 0f && rawR.length >= 4)
+                    } else {
+                        // Strong standalone pronouns/conjunctions (я, и, а, i, a): e.g. "ядумаю", "язнаю", "iam"
+                        if (!hasAnyBigram && fR < p20) continue
+                        highConf = hasAnyBigram || (fR >= p10 && gramLR >= 0f)
+                    }
+                }
+                // Case 3: Prefix-like left word (по, на, за, под, про, не, in, on, to, auf, ein...)
+                rawL in PREFIX_LIKE_WORDS -> {
+                    if (rawR.length < 3 && !hasAnyBigram) continue
+                    if (!hasAnyBigram && fR < p20) continue
+                    highConf = hasStrongBigram || (hasAnyBigram && fR >= p35) || (rawL == "не" && fR >= p20)
+                }
+                // Case 4: Two normal words of length >= 2
+                else -> {
+                    val minLen = minOf(rawL.length, rawR.length)
+                    if (minLen == 2) {
+                        // 2-letter + word (e.g. "тыгде", "мытут", "онбыл", "данет")
+                        if (!hasAnyBigram && (fL < p20 || fR < p20)) continue
+                        highConf = hasAnyBigram || (fL >= p10 && fR >= p20 && gramLR >= 0f)
+                    } else {
+                        // Both words length >= 3 (e.g. "дваслова", "какдела", "приветкак", "добрыйдень", "helloworld")
+                        val thresh = if (hasAnyBigram) p50 else p35
+                        if (fL < thresh || fR < thresh) continue
+                        highConf = hasAnyBigram || (fL >= p20 && fR >= p20) || (minLen >= 4 && fL >= p35 && fR >= p35)
+                    }
+                }
+            }
+
+            // Score on the SAME scale as single-word candidates (average log-freq, not summed!)
+            val avgLn = (ln((fL + 1).toDouble()).toFloat() + ln((fR + 1).toDouble()).toFloat()) * 0.5f
+            val biBonus = if (bi > 0) ln((bi + 1).toDouble()).toFloat() * 0.90f else 0f
+            val prevBonus = if (prevBi > 0) ln((prevBi + 1).toDouble()).toFloat() * 0.55f else 0f
+            val lenBalanceBonus = if (rawL.length >= 3 && rawR.length >= 3) 0.55f else 0f
+            val splitPenalty = if (highConf) 1.55f else 2.65f
+            val sc = avgLn * 1.10f + biBonus + prevBonus + gramLR * 0.60f + lenBalanceBonus - splitPenalty
+
+            if (best == null || sc > best.score) {
+                best = SplitCandidate("$wL $wR", sc, highConf)
+            }
+        }
+        return best
     }
 
     private fun findAccidentalSpaceJoin(prevLow: String, currLow: String, snap: IndexSnapshot): String? {
@@ -1664,58 +1703,6 @@ class T9Engine(private val ctx: Context, private val store: Store) {
         return if (bestWord != null) "$bestWord $currLow" else null
     }
 
-    private fun findCrossLayoutWord(typed: String, snap: IndexSnapshot): String? {
-        if (typed.length < 3) return null
-        val maps = synchronized(geomLock) {
-            if (crossLayoutMaps.isEmpty()) return null
-            ArrayList(crossLayoutMaps)
-        }
-        val low = typed.lowercase()
-        var bestWord: String? = null
-        var bestFreq = 0
-
-        for (map in maps) {
-            val sb = StringBuilder(low.length)
-            var mappedCount = 0
-            for (c in low) {
-                val m = map[c]
-                if (m != null) {
-                    sb.append(m)
-                    mappedCount++
-                } else {
-                    sb.append(c)
-                }
-            }
-            if (mappedCount < (low.length * 0.75f).toInt()) continue
-            val conv = sb.toString()
-            if (conv == low) continue
-
-            val id = snap.exactMap[conv]
-            if (id != null && snap.authoritative[id] && snap.freqs[id] >= 70) {
-                if (snap.freqs[id] > bestFreq) {
-                    bestFreq = snap.freqs[id]
-                    bestWord = snap.words[id]
-                }
-                continue
-            }
-            if (conv in snap.crossLayoutWords) {
-                if (bestFreq < 150) {
-                    bestFreq = 150
-                    bestWord = conv
-                }
-                continue
-            }
-            val stripped = stripDiacriticsAndPunct(conv)
-            snap.strippedMap[stripped]?.firstOrNull()?.let { sid ->
-                if (snap.authoritative[sid] && snap.freqs[sid] >= 80 && snap.freqs[sid] > bestFreq) {
-                    bestFreq = snap.freqs[sid]
-                    bestWord = snap.words[sid]
-                }
-            }
-        }
-        return bestWord?.let { applyCase(typed, it) }
-    }
-
     private fun applyCase(typed: String, cand: String): String {
         if (typed.isEmpty() || cand.isEmpty()) return cand
         val letters = typed.filter { it.isLetter() }
@@ -1740,7 +1727,7 @@ class T9Engine(private val ctx: Context, private val store: Store) {
         if (typed.isEmpty()) return T9Result(emptyList())
         val low = typed.lowercase()
 
-        val snip = synchronized(learnedWords) { snippets[low] }
+        val snip = store.lookupSnippet(low)
         if (snip != null) {
             return T9Result(
                 suggestions = listOf(snip),
@@ -1981,22 +1968,21 @@ class T9Engine(private val ctx: Context, private val store: Store) {
             scored.add(Triple(ex, total, dist))
         }
 
-        val splitCand = findMissedSpaceSplit(low, snap)
-        if (splitCand != null) {
-            val (spText, spScore) = splitCand
-            scored.add(Triple(spText, spScore - 2.35f, 0.58f))
-        }
-
         scored.sortByDescending { it.second }
+        val bestSingleDist = scored.firstOrNull()?.third ?: 99f
+        val likelyValidInflection = isLikelyValidInflection(low, snap)
 
-        var layoutFix: String? = null
-        val bestLocalDist = scored.firstOrNull()?.third ?: 99f
-        if (cfg.layoutSwitchDetect && !isRejected && bestLocalDist > 0.70f) {
-            layoutFix = findCrossLayoutWord(typed, snap)
+        // Only evaluate missed-space split if the typed word is NOT a valid inflection and NOT a close 1-typo word!
+        val splitCand = if (!likelyValidInflection && bestSingleDist > 0.85f) {
+            findMissedSpaceSplit(low, prev1Low, snap)
+        } else null
+
+        if (splitCand != null) {
+            scored.add(Triple(splitCand.text, splitCand.score, 0.90f))
+            scored.sortByDescending { it.second }
         }
 
         val finalSugs = ArrayList<String>(4)
-        if (layoutFix != null) finalSugs.add(layoutFix)
         if (pairReplace != null && finalSugs.none { it.equals(pairReplace, ignoreCase = true) }) {
             finalSugs.add(pairReplace!!)
         }
@@ -2017,29 +2003,32 @@ class T9Engine(private val ctx: Context, private val store: Store) {
         }
 
         val top = scored.firstOrNull()
-        val likelyValidInflection = isLikelyValidInflection(low, snap)
         val allowAuto = !isImmuneHere && !likelyValidInflection
 
         val autoTarget: String? = when {
             !allowAuto -> null
-            layoutFix != null -> layoutFix
             diacriticAuto != null -> diacriticAuto
             top != null -> {
-                val (bestWord, bestScore, bestDist) = top
+                val (bestWord, _, bestDist) = top
                 val isSplit = bestWord.contains(' ')
-                val bestId = snap.exactMap[bestWord]
-                val bestFreq = bestId?.let { snap.freqs[it] } ?: 90
-                val bestBi = bigramWeight(prev1Low, bestWord)
-                val bestTri = trigramWeight(prev2Low, prev1Low, bestWord)
-                val highConfidence = when {
-                    isSplit -> bestScore >= 7.8f
-                    bestDist <= 0.48f -> bestFreq >= 30 || bestBi > 0 || bestTri > 0
-                    bestDist <= 0.85f -> bestFreq >= 50 || bestBi >= 100 || bestTri > 0
-                    bestDist <= 1.25f -> low.length >= 4 && (bestFreq >= 85 || bestBi >= 150 || bestTri > 0)
-                    bestDist <= 1.75f -> low.length >= 6 && (bestFreq >= 120 || bestBi >= 180 || bestTri > 0)
-                    else -> false
+                if (isSplit) {
+                    if (splitCand != null && splitCand.highConfidence && bestSingleDist > 0.90f) {
+                        applyCase(typed, bestWord)
+                    } else null
+                } else {
+                    val bestId = snap.exactMap[bestWord]
+                    val bestFreq = bestId?.let { snap.freqs[it] } ?: 90
+                    val bestBi = bigramWeight(prev1Low, bestWord)
+                    val bestTri = trigramWeight(prev2Low, prev1Low, bestWord)
+                    val highConfidence = when {
+                        bestDist <= 0.48f -> bestFreq >= 30 || bestBi > 0 || bestTri > 0
+                        bestDist <= 0.85f -> bestFreq >= 50 || bestBi >= 100 || bestTri > 0
+                        bestDist <= 1.25f -> low.length >= 4 && (bestFreq >= 85 || bestBi >= 150 || bestTri > 0)
+                        bestDist <= 1.75f -> low.length >= 6 && (bestFreq >= 120 || bestBi >= 180 || bestTri > 0)
+                        else -> false
+                    }
+                    if (highConfidence) applyCase(typed, bestWord) else null
                 }
-                if (highConfidence) applyCase(typed, bestWord) else null
             }
             else -> null
         }
@@ -2048,8 +2037,7 @@ class T9Engine(private val ctx: Context, private val store: Store) {
             suggestions = finalSugs.take(3),
             autoCorrect = autoTarget,
             literalTyped = if (finalSugs.isNotEmpty()) typed else null,
-            replacePrevWord = pairReplace,
-            layoutFix = layoutFix
+            replacePrevWord = pairReplace
         )
     }
 }

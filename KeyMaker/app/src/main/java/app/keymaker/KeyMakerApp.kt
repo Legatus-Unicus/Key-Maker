@@ -11,6 +11,8 @@ class KeyMakerApp : Application() {
                 level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
             Store.trimMemory(aggressive)
             T9Engine.trimSharedCaches(aggressive)
+            EmojiCatalog.trimSearchCache(aggressive)
+            GeminiTranslator.trimCache(aggressive)
         }
     }
 
@@ -18,5 +20,7 @@ class KeyMakerApp : Application() {
         super.onLowMemory()
         Store.trimMemory(aggressive = true)
         T9Engine.trimSharedCaches(aggressive = true)
+        EmojiCatalog.trimSearchCache(aggressive = true)
+        GeminiTranslator.trimCache(aggressive = true)
     }
 }

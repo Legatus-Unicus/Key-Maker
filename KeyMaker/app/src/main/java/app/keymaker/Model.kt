@@ -57,7 +57,8 @@ class Theme(
     var autoCapStart: Boolean = true,
     var autoCapSentence: Boolean = true,
     var autoReturnFromSymbols: Boolean = true,
-    var holdHintMode: Int = 1 // 0 = выкл, 1 = точка (по умолчанию), 2 = первый символ
+    var holdHintMode: Int = 1, // 0 = выкл, 1 = точка (по умолчанию), 2 = первый символ
+    var longPressDelayMs: Int = 350 // 150..800 мс — задержка вызова доп. символов при зажатии
 ) {
     fun copy(): Theme = Theme(
         bg = bg,
@@ -79,7 +80,8 @@ class Theme(
         autoCapStart = autoCapStart,
         autoCapSentence = autoCapSentence,
         autoReturnFromSymbols = autoReturnFromSymbols,
-        holdHintMode = holdHintMode
+        holdHintMode = holdHintMode,
+        longPressDelayMs = longPressDelayMs
     )
 
     fun applyColors(o: Theme) {
@@ -107,6 +109,7 @@ class Theme(
         autoCapSentence = o.autoCapSentence
         autoReturnFromSymbols = o.autoReturnFromSymbols
         holdHintMode = o.holdHintMode
+        longPressDelayMs = o.longPressDelayMs
     }
 
     fun applyLayoutAndBehavior(o: Theme) {
@@ -124,6 +127,7 @@ class Theme(
         autoCapSentence = o.autoCapSentence
         autoReturnFromSymbols = o.autoReturnFromSymbols
         holdHintMode = o.holdHintMode
+        longPressDelayMs = o.longPressDelayMs
     }
 
     fun isDefaultStyle(): Boolean {
@@ -270,7 +274,6 @@ class T9Config(
     var undoAutoCorrectOnBackspace: Boolean = true,
     var contextRealWord: Boolean = true,
     var touchCalibration: Boolean = true,
-    var layoutSwitchDetect: Boolean = true,
     var autoDiacritics: Boolean = true
 ) {
     fun copy(): T9Config = T9Config(
@@ -282,7 +285,6 @@ class T9Config(
         undoAutoCorrectOnBackspace,
         contextRealWord,
         touchCalibration,
-        layoutSwitchDetect,
         autoDiacritics
     )
 }
@@ -336,7 +338,8 @@ class Keyboard(
     var t9DictMode: Int = 0,               // 0 = авто (все активные), 1 = только свои + самообучение, 2 = выбранные
     var t9DictIds: MutableList<String> = mutableListOf(),
     var holdHintModeOverride: Int = -1,    // -1 = как в общих, 0 = выкл, 1 = точка, 2 = 1-й символ
-    var t9UndoAutoCorrectOverride: Int = -1 // -1 = как в общих, 0 = выкл, 1 = вкл
+    var t9UndoAutoCorrectOverride: Int = -1, // -1 = как в общих, 0 = выкл, 1 = вкл
+    var longPressDelayOverride: Int = -1   // -1 = как в общих, иначе 150..800 мс
 ) {
     var letters: Page
         get() {

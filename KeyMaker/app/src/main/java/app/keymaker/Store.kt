@@ -61,6 +61,11 @@ class BackupImportResult(
     val replaced: Boolean
 )
 
+class ClipEntry(
+    val text: String,
+    var pinned: Boolean = false
+)
+
 object Cmap {
     private fun u16(b: ByteBuffer, o: Int): Int = b.getShort(o).toInt() and 0xFFFF
 
@@ -136,6 +141,7 @@ class Store(private val ctx: Context) {
         private val cache = HashMap<String, Typeface>()
         private val jsonArrCache = HashMap<String, String>()
         private val dictScriptCache = HashMap<String, Int>()
+        private var snippetsCache: LinkedHashMap<String, String>? = null
         private val ioExecutor = Executors.newSingleThreadExecutor()
 
         private val maxMemKb: Int = (Runtime.getRuntime().maxMemory() / 1024L).toInt().coerceAtLeast(32768)
@@ -427,6 +433,7 @@ class Store(private val ctx: Context) {
         o.put("ts", t.textScale); o.put("ps", t.popupScale); o.put("ka", t.keyAlpha); o.put("img", t.bgImage ?: ""); o.put("tb", t.toolbar)
         o.put("vib", t.vibration); o.put("pop", t.keyPopup)
         o.put("acs", t.autoCapStart); o.put("acp", t.autoCapSentence); o.put("ars", t.autoReturnFromSymbols); o.put("hh", t.holdHintMode)
+        o.put("lpd", t.longPressDelayMs.coerceIn(150, 800))
         return o
     }
 
@@ -446,6 +453,7 @@ class Store(private val ctx: Context) {
         t.autoCapSentence = o.optBoolean("acp", true)
         t.autoReturnFromSymbols = o.optBoolean("ars", true)
         t.holdHintMode = o.optInt("hh", 1).coerceIn(0, 2)
+        t.longPressDelayMs = o.optInt("lpd", 350).coerceIn(150, 800)
         return t
     }
 
@@ -476,7 +484,8 @@ class Store(private val ctx: Context) {
         if (k.autoCapStartOverride == -1 &&
             k.autoCapSentenceOverride == -1 &&
             k.autoReturnSymOverride == -1 &&
-            k.holdHintModeOverride == -1
+            k.holdHintModeOverride == -1 &&
+            k.longPressDelayOverride == -1
         ) {
             return base
         }
@@ -485,6 +494,7 @@ class Store(private val ctx: Context) {
         if (k.autoCapSentenceOverride != -1) res.autoCapSentence = k.autoCapSentenceOverride == 1
         if (k.autoReturnSymOverride != -1) res.autoReturnFromSymbols = k.autoReturnSymOverride == 1
         if (k.holdHintModeOverride != -1) res.holdHintMode = k.holdHintModeOverride.coerceIn(0, 2)
+        if (k.longPressDelayOverride != -1) res.longPressDelayMs = k.longPressDelayOverride.coerceIn(150, 800)
         return res
     }
 
@@ -498,6 +508,7 @@ class Store(private val ctx: Context) {
             k.autoCapSentenceOverride = -1
             k.autoReturnSymOverride = -1
             k.holdHintModeOverride = -1
+            k.longPressDelayOverride = -1
         }
         writeKeyboards(list)
     }
@@ -515,6 +526,7 @@ class Store(private val ctx: Context) {
             k.autoCapSentenceOverride = -1
             k.autoReturnSymOverride = -1
             k.holdHintModeOverride = -1
+            k.longPressDelayOverride = -1
         }
         writeKeyboards(list)
     }
@@ -691,7 +703,6 @@ class Store(private val ctx: Context) {
                 undoAutoCorrectOnBackspace = o.optBoolean("uac", true),
                 contextRealWord = o.optBoolean("crw", true),
                 touchCalibration = o.optBoolean("tc", true),
-                layoutSwitchDetect = o.optBoolean("lsd", true),
                 autoDiacritics = o.optBoolean("ad", true)
             )
         } catch (e: Exception) {
@@ -719,7 +730,6 @@ class Store(private val ctx: Context) {
         o.put("uac", c.undoAutoCorrectOnBackspace)
         o.put("crw", c.contextRealWord)
         o.put("tc", c.touchCalibration)
-        o.put("lsd", c.layoutSwitchDetect)
         o.put("ad", c.autoDiacritics)
         prefs.edit()
             .putString("t9_config", o.toString())
@@ -1018,36 +1028,6 @@ class Store(private val ctx: Context) {
         return out
     }
 
-    fun loadCrossLayoutExactWords(excludeScriptMask: Int, maxPerDict: Int = 9000): HashSet<String> {
-        val out = HashSet<String>(16384)
-        if (excludeScriptMask == 0) return out
-        for (d in customDicts()) {
-            if (!d.enabled) continue
-            val dMask = detectDictScriptMask(d)
-            if ((dMask and excludeScriptMask) != 0) continue
-            val f = File(dictsDir, d.fileName)
-            if (!f.isFile) continue
-            try {
-                f.bufferedReader(Charsets.UTF_8).use { br ->
-                    var count = 0
-                    while (count < maxPerDict) {
-                        val line = br.readLine() ?: break
-                        val tab = line.indexOf('\t')
-                        if (tab > 0) {
-                            val w = line.substring(0, tab)
-                            if (w.length >= 3) {
-                                out.add(w)
-                                count++
-                            }
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-            }
-        }
-        return out
-    }
-
     fun loadEnabledCustomDictWords(): HashMap<String, Int> = loadDictWordsForIds()
 
     private fun learnedFile(): File = File(ctx.filesDir, "t9_learned.txt")
@@ -1314,39 +1294,72 @@ class Store(private val ctx: Context) {
         bumpT9Version()
     }
 
-    fun loadSnippets(): LinkedHashMap<String, String> {
+    private fun ensureSnippetsCache(): LinkedHashMap<String, String> {
+        synchronized(cacheLock) {
+            snippetsCache?.let { return it }
+        }
         val out = LinkedHashMap<String, String>()
         val f = snippetsFile()
-        if (!f.isFile) return out
-        try {
-            val obj = JSONObject(f.readText(Charsets.UTF_8))
-            val it = obj.keys()
-            while (it.hasNext()) {
-                val k = it.next().trim().lowercase()
-                val v = obj.optString(k, "").trim()
-                if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
+        if (f.isFile) {
+            try {
+                val obj = JSONObject(f.readText(Charsets.UTF_8))
+                val it = obj.keys()
+                while (it.hasNext()) {
+                    val rawKey = it.next()
+                    val k = rawKey.trim().lowercase()
+                    val v = obj.optString(rawKey, "").trim()
+                    if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
         }
-        return out
+        synchronized(cacheLock) {
+            snippetsCache = out
+            return out
+        }
+    }
+
+    fun loadSnippets(): LinkedHashMap<String, String> {
+        val cached = ensureSnippetsCache()
+        synchronized(cacheLock) {
+            return LinkedHashMap(cached)
+        }
+    }
+
+    fun lookupSnippet(rawTrigger: String): String? {
+        val k = rawTrigger.trim().lowercase()
+        if (k.isEmpty()) return null
+        val cached = ensureSnippetsCache()
+        synchronized(cacheLock) {
+            cached[k]?.let { return it }
+            val alt = k.replace('ё', 'е')
+            if (alt != k) cached[alt]?.let { return it }
+            return null
+        }
     }
 
     fun saveSnippets(snippets: Map<String, String>) {
         try {
+            val clean = LinkedHashMap<String, String>()
             val obj = JSONObject()
             for ((k, v) in snippets) {
-                val ck = k.trim().lowercase()
+                val ck = k.trim().replace(Regex("\\s+"), "").lowercase()
                 val cv = v.trim()
-                if (ck.isNotEmpty() && cv.isNotEmpty()) obj.put(ck, cv)
+                if (ck.isNotEmpty() && cv.isNotEmpty()) {
+                    clean[ck] = cv
+                    obj.put(ck, cv)
+                }
+            }
+            synchronized(cacheLock) {
+                snippetsCache = clean
             }
             writeTextAtomic(snippetsFile(), obj.toString())
-            bumpT9Version()
         } catch (_: Exception) {
         }
     }
 
     fun putSnippet(trigger: String, expansion: String) {
-        val ck = trigger.trim().lowercase()
+        val ck = trigger.trim().replace(Regex("\\s+"), "").lowercase()
         val cv = expansion.trim()
         if (ck.isEmpty() || cv.isEmpty()) return
         val map = loadSnippets()
@@ -1355,7 +1368,7 @@ class Store(private val ctx: Context) {
     }
 
     fun deleteSnippet(trigger: String) {
-        val ck = trigger.trim().lowercase()
+        val ck = trigger.trim().replace(Regex("\\s+"), "").lowercase()
         val map = loadSnippets()
         if (map.remove(ck) != null) saveSnippets(map)
     }
@@ -1411,7 +1424,8 @@ class Store(private val ctx: Context) {
             }
             val hhmo = o.optInt("hhmo", -1).let { if (it in 0..2) it else -1 }
             val t9uac = o.optInt("t9uac", -1)
-            return Keyboard(id, name, font, lPages, syms, th, inSw, ct, cc, sle, sre, acso, acpo, arso, t9en, t9ac, t9dm, t9di, hhmo, t9uac)
+            val lpdo = o.optInt("lpdo", -1).let { if (it in 150..800) it else -1 }
+            return Keyboard(id, name, font, lPages, syms, th, inSw, ct, cc, sle, sre, acso, acpo, arso, t9en, t9ac, t9dm, t9di, hhmo, t9uac, lpdo)
         }
         // old format (v1): grid pages
         val rows = o.getInt("rows")
@@ -1493,6 +1507,7 @@ class Store(private val ctx: Context) {
         }
         if (k.holdHintModeOverride != -1) o.put("hhmo", k.holdHintModeOverride)
         if (k.t9UndoAutoCorrectOverride != -1) o.put("t9uac", k.t9UndoAutoCorrectOverride)
+        if (k.longPressDelayOverride != -1) o.put("lpdo", k.longPressDelayOverride.coerceIn(150, 800))
         return o
     }
 
@@ -1510,8 +1525,56 @@ class Store(private val ctx: Context) {
         if (prefs.getString("active", null) == null) setActive(k.id)
     }
 
+    fun duplicateKeyboard(source: Keyboard): Keyboard {
+        val list = keyboards()
+        val existingNames = list.map { it.name }.toHashSet()
+        val baseCopy = tr("{0} (копия)", source.name.trim().ifBlank { tr("Клавиатура") })
+        var copyName = baseCopy
+        var n = 2
+        while (copyName in existingNames) {
+            copyName = "$baseCopy $n"
+            n++
+        }
+        fun clonePageDeep(p: Page): Page = Page(
+            p.rows.map { row -> row.map { it.copy() }.toMutableList() }.toMutableList()
+        )
+        val dup = Keyboard(
+            id = UUID.randomUUID().toString(),
+            name = copyName,
+            font = source.font,
+            letterPages = source.letterPages.map { clonePageDeep(it) }.toMutableList(),
+            symbols = source.symbols.map { clonePageDeep(it) }.toMutableList(),
+            theme = source.theme.copy(),
+            inSwitcher = source.inSwitcher,
+            customTheme = source.customTheme,
+            customControls = source.customControls,
+            syncedLeftEdge = source.syncedLeftEdge,
+            syncedRightEdge = source.syncedRightEdge,
+            autoCapStartOverride = source.autoCapStartOverride,
+            autoCapSentenceOverride = source.autoCapSentenceOverride,
+            autoReturnSymOverride = source.autoReturnSymOverride,
+            t9EnabledOverride = source.t9EnabledOverride,
+            t9AutoCorrectOverride = source.t9AutoCorrectOverride,
+            t9DictMode = source.t9DictMode,
+            t9DictIds = source.t9DictIds.toMutableList(),
+            holdHintModeOverride = source.holdHintModeOverride,
+            t9UndoAutoCorrectOverride = source.t9UndoAutoCorrectOverride,
+            longPressDelayOverride = source.longPressDelayOverride
+        )
+        val srcIdx = list.indexOfFirst { it.id == source.id }
+        if (srcIdx >= 0 && srcIdx < list.size) {
+            list.add(srcIdx + 1, dup)
+        } else {
+            list.add(dup)
+        }
+        writeKeyboards(list)
+        return dup
+    }
+
     fun deleteKeyboard(id: String) {
         writeKeyboards(keyboards().filter { it.id != id })
+        val mru = keyboardMruIds()
+        if (mru.remove(id)) saveKeyboardMruIds(mru)
     }
 
     fun reorderKeyboards(orderedIds: List<String>) {
@@ -1527,8 +1590,41 @@ class Store(private val ctx: Context) {
         writeKeyboards(reordered)
     }
 
-    fun setActive(id: String) {
+    fun smartGlobeSwitch(): Boolean = prefs.getBoolean("kb_smart_switch", true)
+
+    fun setSmartGlobeSwitch(enabled: Boolean) {
+        prefs.edit().putBoolean("kb_smart_switch", enabled).apply()
+    }
+
+    fun keyboardMruIds(): MutableList<String> {
+        val raw = prefs.getString("kb_mru_ids", "") ?: ""
+        if (raw.isEmpty()) return mutableListOf()
+        val out = mutableListOf<String>()
+        val seen = HashSet<String>()
+        for (part in raw.split(',')) {
+            val id = part.trim()
+            if (id.isNotEmpty() && seen.add(id)) out.add(id)
+        }
+        return out
+    }
+
+    private fun saveKeyboardMruIds(ids: List<String>) {
+        val trimmed = if (ids.size > 100) ids.subList(0, 100) else ids
+        prefs.edit().putString("kb_mru_ids", trimmed.joinToString(",")).apply()
+    }
+
+    fun recordKeyboardUsed(id: String) {
+        if (id.isBlank()) return
+        val list = keyboardMruIds()
+        if (list.firstOrNull() == id) return
+        list.remove(id)
+        list.add(0, id)
+        saveKeyboardMruIds(list)
+    }
+
+    fun setActive(id: String, recordMru: Boolean = true) {
         prefs.edit().putString("active", id).apply()
+        if (recordMru) recordKeyboardUsed(id)
     }
 
     fun activeKeyboard(): Keyboard? {
@@ -1538,6 +1634,21 @@ class Store(private val ctx: Context) {
     }
 
     fun switchableKeyboards(): List<Keyboard> = keyboards().filter { it.inSwitcher }
+
+    fun switchableKeyboardsInMruOrder(): List<Keyboard> {
+        val sw = switchableKeyboards()
+        if (sw.size <= 1) return sw
+        val mru = keyboardMruIds()
+        if (mru.isEmpty()) return sw
+        val byId = LinkedHashMap<String, Keyboard>(sw.size)
+        for (k in sw) byId[k.id] = k
+        val ordered = ArrayList<Keyboard>(sw.size)
+        for (id in mru) {
+            byId.remove(id)?.let { ordered.add(it) }
+        }
+        for (rest in byId.values) ordered.add(rest)
+        return ordered
+    }
 
     fun setInSwitcher(id: String, enabled: Boolean) {
         val list = keyboards()
@@ -1855,7 +1966,6 @@ class Store(private val ctx: Context) {
         o.put("uac", c.undoAutoCorrectOnBackspace)
         o.put("crw", c.contextRealWord)
         o.put("tc", c.touchCalibration)
-        o.put("lsd", c.layoutSwitchDetect)
         o.put("ad", c.autoDiacritics)
         return o
     }
@@ -1871,7 +1981,6 @@ class Store(private val ctx: Context) {
             undoAutoCorrectOnBackspace = o.optBoolean("uac", true),
             contextRealWord = o.optBoolean("crw", true),
             touchCalibration = o.optBoolean("tc", true),
-            layoutSwitchDetect = o.optBoolean("lsd", true),
             autoDiacritics = o.optBoolean("ad", true)
         )
     }
@@ -1981,12 +2090,19 @@ class Store(private val ctx: Context) {
             meta.put("globalKeyboardTheme", themeJson(gTheme))
             meta.put("globalControls", controlsToJson(gControls))
             meta.put("newKeyboardNumberRowMode", newKeyboardNumberRowMode())
+            meta.put("smartGlobeSwitch", smartGlobeSwitch())
+            val mruArr = JSONArray()
+            for (mid in keyboardMruIds()) mruArr.put(mid)
+            meta.put("keyboardMruIds", mruArr)
             meta.put("appLang", I18n.getSavedPref(ctx))
             meta.put("t9Config", t9ConfigToJson(t9Cfg))
             meta.put("customDicts", dictsArr)
             meta.put("globalNoteStyle", noteStyleToJson(gNoteStyle))
             meta.put("noteFolders", foldersArr)
             meta.put("notes", notesArr)
+            val pinnedClipsArr = JSONArray()
+            for (ce in clipEntries()) if (ce.pinned) pinnedClipsArr.put(ce.text)
+            if (pinnedClipsArr.length() > 0) meta.put("pinnedClips", pinnedClipsArr)
 
             // Collect all referenced background images
             val bgNames = LinkedHashSet<String>()
@@ -2245,6 +2361,33 @@ class Store(private val ctx: Context) {
             if (meta.has("newKeyboardNumberRowMode")) {
                 setNewKeyboardNumberRowMode(meta.optInt("newKeyboardNumberRowMode", 1))
             }
+            if (meta.has("smartGlobeSwitch")) {
+                setSmartGlobeSwitch(meta.optBoolean("smartGlobeSwitch", true))
+            }
+            meta.optJSONArray("pinnedClips")?.let { arr ->
+                val curClips = if (replaceExisting) mutableListOf() else clipEntries()
+                val seen = curClips.map { it.text }.toHashSet()
+                for (i in 0 until arr.length()) {
+                    val txt = arr.optString(i, "")
+                    if (txt.isNotBlank()) {
+                        val existing = curClips.firstOrNull { it.text == txt }
+                        if (existing != null) {
+                            existing.pinned = true
+                        } else if (seen.add(txt)) {
+                            curClips.add(0, ClipEntry(txt, pinned = true))
+                        }
+                    }
+                }
+                writeClipEntries(curClips)
+            }
+            meta.optJSONArray("keyboardMruIds")?.let { arr ->
+                val list = mutableListOf<String>()
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i, "").trim()
+                    if (v.isNotEmpty()) list.add(v)
+                }
+                if (list.isNotEmpty()) saveKeyboardMruIds(list)
+            }
             if (meta.has("appLang")) {
                 I18n.setSavedPref(ctx, meta.optString("appLang", "auto"))
             }
@@ -2399,6 +2542,7 @@ class Store(private val ctx: Context) {
             } else if (replaceExisting) {
                 snippetsFile().delete()
             }
+            synchronized(cacheLock) { snippetsCache = null }
 
             // 6b. Note folders
             val foldersArr = meta.optJSONArray("noteFolders")
@@ -2822,5 +2966,138 @@ class Store(private val ctx: Context) {
         list.add(0, emoji)
         val trimmed = if (list.size > 48) list.subList(0, 48) else list
         prefs.edit().putString("recent_emojis", trimmed.joinToString("\n")).apply()
+    }
+
+    // ---------- clipboard history & pinned items ----------
+    fun clipEntries(): MutableList<ClipEntry> {
+        val a = readArr("clips.json")
+        val pinned = mutableListOf<ClipEntry>()
+        val recent = mutableListOf<ClipEntry>()
+        val seen = HashSet<String>()
+        for (i in 0 until a.length()) {
+            val o = a.optJSONObject(i) ?: continue
+            val t = o.optString("t", "")
+            if (t.isBlank() || !seen.add(t)) continue
+            val pin = o.optBoolean("p", false)
+            if (pin) pinned.add(ClipEntry(t, true)) else recent.add(ClipEntry(t, false))
+        }
+        val out = ArrayList<ClipEntry>(pinned.size + recent.size)
+        out.addAll(pinned)
+        out.addAll(recent)
+        return out
+    }
+
+    private fun writeClipEntries(list: List<ClipEntry>) {
+        val pinned = list.filter { it.pinned }
+        val recent = list.filter { !it.pinned }.take(30)
+        val a = JSONArray()
+        for (c in pinned) {
+            val o = JSONObject()
+            o.put("t", c.text)
+            o.put("p", true)
+            a.put(o)
+        }
+        for (c in recent) {
+            val o = JSONObject()
+            o.put("t", c.text)
+            o.put("p", false)
+            a.put(o)
+        }
+        writeArr("clips.json", a)
+    }
+
+    fun addClipEntry(text: String) {
+        if (text.isBlank()) return
+        val list = clipEntries()
+        val existing = list.firstOrNull { it.text == text }
+        if (existing != null) {
+            if (existing.pinned) return // Keep pinned items untouched in their pinned section
+            list.remove(existing)
+            val firstUnpinned = list.indexOfFirst { !it.pinned }.let { if (it < 0) list.size else it }
+            list.add(firstUnpinned, ClipEntry(text, pinned = false))
+        } else {
+            val firstUnpinned = list.indexOfFirst { !it.pinned }.let { if (it < 0) list.size else it }
+            list.add(firstUnpinned, ClipEntry(text, pinned = false))
+        }
+        writeClipEntries(list)
+    }
+
+    fun togglePinClip(text: String): Boolean {
+        val list = clipEntries()
+        val idx = list.indexOfFirst { it.text == text }
+        if (idx < 0) return false
+        val item = list.removeAt(idx)
+        val nowPinned = !item.pinned
+        item.pinned = nowPinned
+        if (nowPinned) {
+            list.add(0, item)
+        } else {
+            val firstUnpinned = list.indexOfFirst { !it.pinned }.let { if (it < 0) list.size else it }
+            list.add(firstUnpinned, item)
+        }
+        writeClipEntries(list)
+        return nowPinned
+    }
+
+    fun deleteClipEntry(text: String) {
+        val list = clipEntries()
+        if (list.removeAll { it.text == text }) {
+            writeClipEntries(list)
+        }
+    }
+
+    // ---------- Gemini AI Translator settings ----------
+    fun geminiApiKey(): String = (prefs.getString("gemini_api_key", "") ?: "").trim()
+
+    fun setGeminiApiKey(key: String) {
+        prefs.edit().putString("gemini_api_key", key.trim()).apply()
+        GeminiTranslator.clearCache()
+    }
+
+    fun geminiModel(): String {
+        val raw = (prefs.getString("gemini_model", GeminiTranslator.DEFAULT_MODEL) ?: GeminiTranslator.DEFAULT_MODEL).trim()
+        return when (raw) {
+            "", "gemini-2.5-flash-lite" -> "gemini-flash-lite-latest"
+            "gemini-2.5-flash" -> "gemini-flash-latest"
+            "gemini-2.5-pro" -> "gemini-pro-latest"
+            else -> raw
+        }
+    }
+
+    fun setGeminiModel(model: String) {
+        val clean = model.trim().ifEmpty { GeminiTranslator.DEFAULT_MODEL }
+        prefs.edit().putString("gemini_model", clean).apply()
+        GeminiTranslator.clearCache()
+    }
+
+    fun translateSourceLang(): String =
+        (prefs.getString("tr_src_lang", GeminiTranslator.AUTO_CODE) ?: GeminiTranslator.AUTO_CODE)
+            .ifEmpty { GeminiTranslator.AUTO_CODE }
+
+    fun setTranslateSourceLang(code: String) {
+        prefs.edit().putString("tr_src_lang", code).apply()
+        if (code != GeminiTranslator.AUTO_CODE) recordRecentTranslateLang(code)
+    }
+
+    fun translateTargetLang(): String =
+        (prefs.getString("tr_tgt_lang", "en") ?: "en").ifEmpty { "en" }
+
+    fun setTranslateTargetLang(code: String) {
+        prefs.edit().putString("tr_tgt_lang", code).apply()
+        if (code != GeminiTranslator.AUTO_CODE) recordRecentTranslateLang(code)
+    }
+
+    fun recentTranslateLangs(): List<String> {
+        val raw = prefs.getString("tr_recent_langs", "") ?: ""
+        if (raw.isEmpty()) return emptyList()
+        return raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    private fun recordRecentTranslateLang(code: String) {
+        val list = recentTranslateLangs().toMutableList()
+        list.remove(code)
+        list.add(0, code)
+        val trimmed = if (list.size > 8) list.subList(0, 8) else list
+        prefs.edit().putString("tr_recent_langs", trimmed.joinToString(",")).apply()
     }
 }

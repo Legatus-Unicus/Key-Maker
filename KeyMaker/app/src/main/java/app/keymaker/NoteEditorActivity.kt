@@ -62,7 +62,7 @@ class NoteEditorActivity : Activity() {
         private const val MIN_SIZE = 6
         private const val MAX_SIZE = 120
         private const val MIN_ZOOM = 0.50f
-        private const val MAX_ZOOM = 2.50f
+        private const val MAX_ZOOM = 3.00f
         private const val MAX_UNDO = 40
         private const val MAX_UNDO_CHARS = 3_500_000
     }
@@ -161,7 +161,19 @@ class NoteEditorActivity : Activity() {
         var zoomScale: Float = 1f
         var viewportWidth: Int = 0
         var viewportHeight: Int = 0
+        var onScaledRectRequest: ((Rect, Boolean) -> Boolean)? = null
         private var lastMeasuredBaseW: Int = -1
+
+        override fun requestChildRectangleOnScreen(child: View, rectangle: Rect, immediate: Boolean): Boolean {
+            val cb = onScaledRectRequest ?: return false
+            val scaled = Rect(
+                (rectangle.left * zoomScale + child.translationX).roundToInt(),
+                (rectangle.top * zoomScale + child.translationY).roundToInt(),
+                (rectangle.right * zoomScale + child.translationX).roundToInt(),
+                (rectangle.bottom * zoomScale + child.translationY).roundToInt()
+            )
+            return cb(scaled, immediate)
+        }
 
         init {
             clipChildren = false
@@ -223,19 +235,16 @@ class NoteEditorActivity : Activity() {
         fun canAutoScrollToCursor(): Boolean =
             !userDragging && !pinchActive && SystemClock.uptimeMillis() <= allowAutoScrollUntil
 
+        // Always return 0 / false here so Android's unscaled ScrollView/HorizontalScrollView
+        // NEVER miscalculates cursor Y/X under scaleX/scaleY and jumps to the top of the note!
+        // Exact scaled cursor tracking is handled cleanly by wrapper.onScaledRectRequest below.
         val vScroll: ScrollView = object : ScrollView(ctx) {
-            override fun computeScrollDeltaToGetChildRectOnScreen(rect: Rect): Int {
-                return if (canAutoScrollToCursor()) super.computeScrollDeltaToGetChildRectOnScreen(rect) else 0
-            }
-
-            override fun requestChildRectangleOnScreen(child: View, rectangle: Rect, immediate: Boolean): Boolean {
-                return if (canAutoScrollToCursor()) super.requestChildRectangleOnScreen(child, rectangle, immediate) else false
-            }
+            override fun computeScrollDeltaToGetChildRectOnScreen(rect: Rect): Int = 0
+            override fun requestChildRectangleOnScreen(child: View, rectangle: Rect, immediate: Boolean): Boolean = false
         }
 
         val hScroll: HorizontalScrollView = object : HorizontalScrollView(ctx) {
             override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-                // At 100% zoom or smaller, never intercept or fight with vertical page scrolling!
                 if (scaleFactor <= 1.01f) return false
                 return super.onInterceptTouchEvent(ev)
             }
@@ -246,17 +255,8 @@ class NoteEditorActivity : Activity() {
                 return super.onTouchEvent(ev)
             }
 
-            override fun computeScrollDeltaToGetChildRectOnScreen(rect: Rect): Int {
-                return if (scaleFactor > 1.01f && canAutoScrollToCursor()) {
-                    super.computeScrollDeltaToGetChildRectOnScreen(rect)
-                } else 0
-            }
-
-            override fun requestChildRectangleOnScreen(child: View, rectangle: Rect, immediate: Boolean): Boolean {
-                return if (scaleFactor > 1.01f && canAutoScrollToCursor()) {
-                    super.requestChildRectangleOnScreen(child, rectangle, immediate)
-                } else false
-            }
+            override fun computeScrollDeltaToGetChildRectOnScreen(rect: Rect): Int = 0
+            override fun requestChildRectangleOnScreen(child: View, rectangle: Rect, immediate: Boolean): Boolean = false
         }
 
         val wrapper = ScaledContentWrapper(ctx)
@@ -301,6 +301,41 @@ class NoteEditorActivity : Activity() {
             contentHost.orientation = LinearLayout.VERTICAL
             contentHost.clipChildren = false
             contentHost.clipToPadding = false
+            wrapper.onScaledRectRequest = { scaled, _ ->
+                if (canAutoScrollToCursor()) {
+                    val visH = vScroll.height
+                    if (visH > 0) {
+                        val curY = vScroll.scrollY
+                        val padY = ctx.dp(24)
+                        val edgeY = ctx.dp(8)
+                        val maxY = (wrapper.height - visH).coerceAtLeast(0)
+                        if (scaled.bottom > curY + visH - edgeY) {
+                            val targetY = (scaled.bottom - visH + padY).coerceIn(0, maxY)
+                            if (targetY != curY) vScroll.scrollTo(0, targetY)
+                        } else if (scaled.top < curY + edgeY) {
+                            val targetY = (scaled.top - padY).coerceIn(0, maxY)
+                            if (targetY != curY) vScroll.scrollTo(0, targetY)
+                        }
+                    }
+                    if (scaleFactor > 1.01f) {
+                        val visW = hScroll.width
+                        if (visW > 0) {
+                            val curX = hScroll.scrollX
+                            val padX = ctx.dp(28)
+                            val edgeX = ctx.dp(8)
+                            val maxX = (wrapper.width - visW).coerceAtLeast(0)
+                            if (scaled.right > curX + visW - edgeX) {
+                                val targetX = (scaled.right - visW + padX).coerceIn(0, maxX)
+                                if (targetX != curX) hScroll.scrollTo(targetX, 0)
+                            } else if (scaled.left < curX + edgeX) {
+                                val targetX = (scaled.left - padX).coerceIn(0, maxX)
+                                if (targetX != curX) hScroll.scrollTo(targetX, 0)
+                            }
+                        }
+                    }
+                }
+                true
+            }
             wrapper.addView(contentHost)
 
             hScroll.isHorizontalScrollBarEnabled = false
@@ -409,6 +444,9 @@ class NoteEditorActivity : Activity() {
     private lateinit var strikeBtn: TextView
     private lateinit var colorBtn: TextView
     private lateinit var lineSpacingBtn: TextView
+    private lateinit var checkBtn: TextView
+    private lateinit var bulletBtn: TextView
+    private lateinit var numListBtn: TextView
     private lateinit var alignLeftBtn: TextView
     private lateinit var alignCenterBtn: TextView
     private lateinit var alignRightBtn: TextView
@@ -658,36 +696,40 @@ class NoteEditorActivity : Activity() {
         lineSpacingBtn.minWidth = dp(54)
         addFmt(lineSpacingBtn)
 
-        addFmt(fmtBtn("☑", Typeface.NORMAL, 0) {
+        fun runListToggle(kind: Int) {
             withActiveEditor { ed ->
+                val bId = blockIdOf(ed)
+                val s = selS(ed)
+                val e = selE(ed)
+                val wasEmpty = (s == e && isLineEmptyAt(ed.text, s))
+                val emptySt = if (wasEmpty && bId != null) resolveEmptyLineStyle(ed, bId, activePageIdx, lineIndexAt(ed.text, s)) else null
                 recordBeforeDiscreteChange()
                 suppressHistory = true
-                RichText.toggleChecklist(ed.text, selS(ed), selE(ed))
+                val inserted = when (kind) {
+                    1 -> RichText.toggleChecklist(ed.text, s, e)
+                    2 -> RichText.toggleList(ed.text, s, e, false)
+                    else -> RichText.toggleList(ed.text, s, e, true)
+                }
+                if (wasEmpty && inserted != null) {
+                    val (ms, me) = inserted
+                    if (emptySt != null && !emptySt.isEmpty()) {
+                        RichText.applyCursorStyle(ed.text, ms, me, emptySt, defaultSizeFor(ed), note.font, note.lineSpacing) { store.typeface(it) }
+                    }
+                    ed.setSelection(me.coerceAtMost(ed.text.length))
+                }
                 RichText.refreshTaskSpans(ed.text, C.PURPLE, note.fg)
                 suppressHistory = false
+                syncEmptyCursorAppearance(ed, bId ?: "", activePageIdx)
                 finalizeDiscreteChange()
             }
-        })
-        addFmt(fmtBtn("•", Typeface.NORMAL, 0) {
-            withActiveEditor { ed ->
-                recordBeforeDiscreteChange()
-                suppressHistory = true
-                RichText.toggleList(ed.text, selS(ed), selE(ed), false)
-                RichText.refreshTaskSpans(ed.text, C.PURPLE, note.fg)
-                suppressHistory = false
-                finalizeDiscreteChange()
-            }
-        })
-        addFmt(fmtBtn("1.", Typeface.NORMAL, 0) {
-            withActiveEditor { ed ->
-                recordBeforeDiscreteChange()
-                suppressHistory = true
-                RichText.toggleList(ed.text, selS(ed), selE(ed), true)
-                RichText.refreshTaskSpans(ed.text, C.PURPLE, note.fg)
-                suppressHistory = false
-                finalizeDiscreteChange()
-            }
-        })
+        }
+
+        checkBtn = fmtBtn("☑", Typeface.NORMAL, 0) { runListToggle(1) }
+        bulletBtn = fmtBtn("•", Typeface.NORMAL, 0) { runListToggle(2) }
+        numListBtn = fmtBtn("1.", Typeface.NORMAL, 0) { runListToggle(3) }
+        addFmt(checkBtn)
+        addFmt(bulletBtn)
+        addFmt(numListBtn)
 
         addFmt(fmtBtn("←Tab", Typeface.BOLD, 0) {
             withActiveEditor { ed ->
@@ -952,6 +994,93 @@ class NoteEditorActivity : Activity() {
             return resolveEmptyLineStyle(ed, editorId, pageIdx, lineIndexAt(ed.text, pos))
         }
         return null
+    }
+
+    private fun headingScaleFor(level: Int): Float = when (level) {
+        1 -> 1.58f
+        2 -> 1.35f
+        3 -> 1.18f
+        4 -> 1.07f
+        else -> 1f
+    }
+
+    /**
+     * Ensures that an empty note sheet (hint "Пишите здесь…" + cursor) AND any empty line after Enter
+     * immediately match the selected text size, heading scale, and font!
+     */
+    private fun syncEmptyCursorAppearance(ed: NoteEditText, editorId: String, pageIdx: Int) {
+        val baseSp = defaultSizeFor(ed)
+        val scaledDensity = resources.displayMetrics.scaledDensity
+        val basePx = baseSp * scaledDensity
+        val editable = ed.text
+        val curPos = selS(ed).coerceIn(0, editable.length)
+        var needReflow = false
+
+        val prevApplying = applyingPendingNow
+        applyingPendingNow = true
+        try {
+            // 1. If cursor is on an INTERIOR empty line (its char at curPos is '\n'), stamp its exact size on that '\n'
+            if (curPos < editable.length && isLineEmptyAt(editable, curPos) && editable[curPos] == '\n') {
+                val lineIdx = lineIndexAt(editable, curPos)
+                val eff = resolveEmptyLineStyle(ed, editorId, pageIdx, lineIdx)
+                val targetSp = when {
+                    eff.heading != null && eff.heading!! in 1..4 -> (baseSp * headingScaleFor(eff.heading!!)).roundToInt()
+                    eff.size != null -> eff.size!!
+                    else -> baseSp
+                }.coerceIn(MIN_SIZE, MAX_SIZE)
+                RichText.setEmptyNewlineSize(editable, curPos, targetSp)
+                needReflow = true
+            }
+
+            // 2. Determine the exact size needed for ed.textSize (controls hint "Пишите здесь…" + empty-doc cursor + trailing empty line cursor after '\n')
+            val isWholeEmpty = editable.isEmpty()
+            val endsWithEmptyLine = editable.isNotEmpty() && editable[editable.length - 1] == '\n'
+
+            val desiredPaintSp: Float = if (isWholeEmpty || endsWithEmptyLine) {
+                val trailingLineIdx = lineIndexAt(editable, editable.length)
+                val eff = resolveEmptyLineStyle(ed, editorId, pageIdx, trailingLineIdx)
+                when {
+                    eff.heading != null && eff.heading!! in 1..4 -> (baseSp * headingScaleFor(eff.heading!!)).coerceIn(MIN_SIZE.toFloat(), MAX_SIZE.toFloat())
+                    eff.size != null -> eff.size!!.toFloat().coerceIn(MIN_SIZE.toFloat(), MAX_SIZE.toFloat())
+                    else -> baseSp.toFloat()
+                }
+            } else {
+                baseSp.toFloat()
+            }
+
+            val desiredPx = desiredPaintSp * scaledDensity
+            if (abs(ed.textSize - desiredPx) > 0.5f) {
+                if (editable.isNotEmpty()) {
+                    // Lock existing unspanned characters & headings before altering ed.textSize so earlier lines NEVER change!
+                    RichText.lockUnspannedTextAtBaseSize(editable, baseSp, basePx)
+                }
+                ed.textSize = desiredPaintSp
+                needReflow = true
+            }
+
+            // 3. If sheet is empty and has the placeholder hint "Пишите здесь…", also reflect chosen font & alignment!
+            if (isWholeEmpty && !editorId.startsWith("tbl:")) {
+                val eff0 = resolveEmptyLineStyle(ed, editorId, pageIdx, 0)
+                val al = eff0.align ?: Layout.Alignment.ALIGN_NORMAL
+                val desiredG = Gravity.TOP or gravityForAlign(al)
+                if (ed.gravity != desiredG) ed.gravity = desiredG
+
+                val curHintStr = ed.hint?.toString() ?: ""
+                if (curHintStr.isNotEmpty()) {
+                    val hintSp = android.text.SpannableString(curHintStr)
+                    val targetSp = desiredPaintSp.roundToInt().coerceIn(MIN_SIZE, MAX_SIZE)
+                    hintSp.setSpan(android.text.style.AbsoluteSizeSpan(targetSp, true), 0, hintSp.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    if (eff0.fontSet) {
+                        val tf = if (eff0.fontName != null) store.typeface(eff0.fontName) else Typeface.DEFAULT
+                        hintSp.setSpan(CustomFontSpan(eff0.fontName, tf), 0, hintSp.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                    ed.hint = hintSp
+                }
+            }
+        } finally {
+            applyingPendingNow = prevApplying
+        }
+        if (needReflow) forceReflow(ed)
     }
 
     private fun shiftLineStyles(editorId: String, editLine: Int, removedNl: Int, addedNl: Int) {
@@ -1244,6 +1373,7 @@ class NoteEditorActivity : Activity() {
             } else {
                 val target = styleTargetAtCursor(ed, bId, s)
                 target.size = clamped
+                syncEmptyCursorAppearance(ed, bId, activePageIdx)
                 updateFormatToolbar()
             }
             refreshPopupHighlights()
@@ -1301,6 +1431,7 @@ class NoteEditorActivity : Activity() {
                     } else {
                         val target = styleTargetAtCursor(ed, bId, s)
                         target.size = baseDef
+                        syncEmptyCursorAppearance(ed, bId, activePageIdx)
                         updateFormatToolbar()
                     }
                 }
@@ -1410,6 +1541,7 @@ class NoteEditorActivity : Activity() {
                 } else {
                     val target = styleTargetAtCursor(ed, bId, cs)
                     target.heading = lvl
+                    syncEmptyCursorAppearance(ed, bId, activePageIdx)
                     updateFormatToolbar()
                 }
             }
@@ -2751,10 +2883,7 @@ class NoteEditorActivity : Activity() {
                     val initialSp = RichText.fromJson(block.text, block.spans, note.lineSpacing) { store.typeface(it) }
                     RichText.refreshTaskSpans(initialSp, C.PURPLE, note.fg)
                     ed.setText(initialSp)
-                    if (initialSp.isEmpty()) {
-                        val initAl = blockLineStyles[block.id]?.get(0)?.align
-                        if (initAl != null) ed.gravity = Gravity.TOP or gravityForAlign(initAl)
-                    }
+                    syncEmptyCursorAppearance(ed, block.id, pageIdx)
 
                     ed.setOnKeyListener { _, keyCode, event ->
                         if (keyCode == KeyEvent.KEYCODE_DEL &&
@@ -3030,6 +3159,20 @@ class NoteEditorActivity : Activity() {
                                 }
                             }
                         }
+                        // If user pressed Enter on an empty line with custom size, lock that empty line's height on '\n'!
+                        if (wasEmptyLine && nlPos in 0 until editable.length && editable[nlPos] == '\n') {
+                            val prevLineIdx = lineIndexAt(editable, nlPos)
+                            val prevEff = resolveEmptyLineStyle(ed, editorId, pageIdx, prevLineIdx)
+                            val prevSz = when {
+                                prevEff.heading != null && prevEff.heading!! in 1..4 -> (baseSizeSp * headingScaleFor(prevEff.heading!!)).roundToInt()
+                                prevEff.size != null -> prevEff.size!!
+                                else -> baseSizeSp
+                            }.coerceIn(MIN_SIZE, MAX_SIZE)
+                            if (prevSz != baseSizeSp || abs(ed.textSize - baseSizeSp * resources.displayMetrics.scaledDensity) > 0.5f) {
+                                RichText.setEmptyNewlineSize(editable, nlPos, prevSz)
+                                needReflow = true
+                            }
+                        }
                         // If user had armed a mid-line style at end of line and pressed Enter, carry it to the new line!
                         if (midLineBlockId == editorId && midLineStyle != null && !midLineStyle!!.isEmpty()) {
                             val newLineIdx = lineIndexAt(editable, nlPos + 1)
@@ -3047,14 +3190,62 @@ class NoteEditorActivity : Activity() {
                         while (lead < prevLine.length && (prevLine[lead] == ' ' || prevLine[lead] == '\t')) lead++
                         val indentPrefix = prevLine.substring(0, lead)
                         val rest = prevLine.substring(lead)
-                        if (rest.startsWith(RichText.TASK_UNCHECKED) || rest.startsWith(RichText.TASK_CHECKED)) {
-                            val bodyAfterBox = rest.substring(2)
-                            if (bodyAfterBox.isEmpty()) {
-                                editable.delete(prevStart, nlPos + 1)
-                            } else {
-                                val insertStr = indentPrefix + RichText.TASK_UNCHECKED
-                                editable.insert(nlPos + 1, insertStr)
-                                ed.setSelection((nlPos + 1 + insertStr.length).coerceAtMost(editable.length))
+                        val carryListSt = if (nlPos > prevStart) {
+                            RichText.captureCharStyle(editable, nlPos - 1, note.lineSpacing)
+                        } else CursorStyle()
+
+                        fun styleInsertedListPrefix(stPos: Int, enPos: Int) {
+                            if (!carryListSt.isEmpty() && enPos > stPos) {
+                                if (RichText.applyCursorStyle(editable, stPos, enPos, carryListSt, baseSizeSp, note.font, note.lineSpacing) { store.typeface(it) }) {
+                                    needReflow = true
+                                }
+                            }
+                        }
+
+                        val numMatch = Regex("^(\\d+)\\. (.*)$").matchEntire(rest)
+                        when {
+                            rest.startsWith(RichText.TASK_UNCHECKED) || rest.startsWith(RichText.TASK_CHECKED) -> {
+                                val bodyAfterBox = rest.substring(2)
+                                if (bodyAfterBox.isBlank()) {
+                                    val delEnd = if (nlPos + 1 >= editable.length) nlPos + 1 else nlPos
+                                    editable.delete(prevStart, delEnd)
+                                    ed.setSelection(prevStart.coerceAtMost(editable.length))
+                                } else {
+                                    val insertStr = indentPrefix + RichText.TASK_UNCHECKED
+                                    editable.insert(nlPos + 1, insertStr)
+                                    styleInsertedListPrefix(nlPos + 1, nlPos + 1 + insertStr.length)
+                                    ed.setSelection((nlPos + 1 + insertStr.length).coerceAtMost(editable.length))
+                                }
+                            }
+                            rest.startsWith("• ") -> {
+                                val bodyAfterBullet = rest.substring(2)
+                                if (bodyAfterBullet.isBlank()) {
+                                    val delEnd = if (nlPos + 1 >= editable.length) nlPos + 1 else nlPos
+                                    editable.delete(prevStart, delEnd)
+                                    ed.setSelection(prevStart.coerceAtMost(editable.length))
+                                } else {
+                                    val insertStr = indentPrefix + "• "
+                                    editable.insert(nlPos + 1, insertStr)
+                                    styleInsertedListPrefix(nlPos + 1, nlPos + 1 + insertStr.length)
+                                    ed.setSelection((nlPos + 1 + insertStr.length).coerceAtMost(editable.length))
+                                }
+                            }
+                            numMatch != null -> {
+                                val curNum = numMatch.groupValues[1].toIntOrNull() ?: 1
+                                val bodyAfterNum = numMatch.groupValues[2]
+                                if (bodyAfterNum.isBlank()) {
+                                    val delEnd = if (nlPos + 1 >= editable.length) nlPos + 1 else nlPos
+                                    editable.delete(prevStart, delEnd)
+                                    ed.setSelection(prevStart.coerceAtMost(editable.length))
+                                } else {
+                                    val nextNum = curNum + 1
+                                    val insertStr = "$indentPrefix$nextNum. "
+                                    editable.insert(nlPos + 1, insertStr)
+                                    val afterIns = nlPos + 1 + insertStr.length
+                                    styleInsertedListPrefix(nlPos + 1, afterIns)
+                                    RichText.renumberFollowingLines(editable, afterIns, indentPrefix, nextNum)
+                                    ed.setSelection(afterIns.coerceAtMost(editable.length))
+                                }
                             }
                         }
                     }
@@ -3067,6 +3258,7 @@ class NoteEditorActivity : Activity() {
                 val didDelete = lastDeletedChars
                 lastDeletedChars = false
                 if (!suppressHistory) {
+                    syncEmptyCursorAppearance(ed, editorId, pageIdx)
                     workspace.allowAutoScrollFor(350L)
                     scheduleTypingCheckpoint()
                     updateFormatToolbar()
@@ -3618,6 +3810,11 @@ class NoteEditorActivity : Activity() {
         val ls = activeSt?.lineSpacing ?: RichText.lineSpacingAt(ed.text, s, e, note.lineSpacing)
         setTxt(lineSpacingBtn, "↕ ${fmtSpacing(ls)}")
         setFmtHighlight(lineSpacingBtn, abs(ls - note.lineSpacing) >= 0.02f)
+
+        val listKind = RichText.listKindAt(ed.text, s, e)
+        setFmtHighlight(checkBtn, listKind == 1)
+        setFmtHighlight(bulletBtn, listKind == 2)
+        setFmtHighlight(numListBtn, listKind == 3)
 
         val curAlign = activeSt?.align ?: RichText.alignAt(ed.text, s, e)
         setFmtHighlight(alignLeftBtn, false)
@@ -5107,6 +5304,7 @@ class NoteEditorActivity : Activity() {
                 val target = styleTargetAtCursor(ed, bId, s)
                 target.fontSet = true
                 target.fontName = note.font
+                syncEmptyCursorAppearance(ed, bId, activePageIdx)
                 updateFormatToolbar()
             }
         })
@@ -5125,6 +5323,7 @@ class NoteEditorActivity : Activity() {
                 val target = styleTargetAtCursor(ed, bId, s)
                 target.fontSet = true
                 target.fontName = null
+                syncEmptyCursorAppearance(ed, bId, activePageIdx)
                 updateFormatToolbar()
             }
         })
@@ -5144,6 +5343,7 @@ class NoteEditorActivity : Activity() {
                     val target = styleTargetAtCursor(ed, bId, s)
                     target.fontSet = true
                     target.fontName = n
+                    syncEmptyCursorAppearance(ed, bId, activePageIdx)
                     updateFormatToolbar()
                 }
             })

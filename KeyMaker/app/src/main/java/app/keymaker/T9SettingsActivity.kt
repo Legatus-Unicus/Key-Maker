@@ -127,16 +127,7 @@ class T9SettingsActivity : Activity() {
                 save()
                 render()
             })
-            addView(groupDivider())
-            addView(switchRow(
-                tr("Автоопределение раскладки (⇄)"),
-                tr("Распознаёт ввод не на той раскладке (напр. ghbdtn → привет)"),
-                cfg.layoutSwitchDetect
-            ) {
-                cfg.layoutSwitchDetect = !cfg.layoutSwitchDetect
-                save()
-                render()
-            })
+
             addView(groupDivider())
             addView(switchRow(
                 tr("Авто-диакритика, ё и дефисы"),
@@ -507,7 +498,7 @@ class T9SettingsActivity : Activity() {
             actions = listOf(
                 SheetAction(tr("Отмена"), outline = true),
                 SheetAction(tr("Сохранить"), C.BLUE) {
-                    val t = trigEt.text.toString().trim()
+                    val t = trigEt.text.toString().trim().replace(Regex("\\s+"), "")
                     val e = expEt.text.toString().trim()
                     if (t.isEmpty() || e.isEmpty()) {
                         Toast.makeText(this, tr("Заполните оба поля"), Toast.LENGTH_SHORT).show()
@@ -516,6 +507,7 @@ class T9SettingsActivity : Activity() {
                             store.deleteSnippet(existingTrigger)
                         }
                         store.putSnippet(t, e)
+                        Toast.makeText(this, "$t  →  $e", Toast.LENGTH_SHORT).show()
                         render()
                     }
                 }

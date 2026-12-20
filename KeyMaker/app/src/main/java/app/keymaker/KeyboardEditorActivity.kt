@@ -607,6 +607,76 @@ class KeyboardEditorActivity : Activity() {
             row.map { k -> k.copy() }.toMutableList()
         }.toMutableList())
 
+    private fun keysEqual(a: Key, b: Key): Boolean =
+        a.lower == b.lower &&
+            a.upper == b.upper &&
+            a.hold == b.hold &&
+            a.upperHold == b.upperHold &&
+            a.customUpperHold == b.customUpperHold &&
+            a.radius == b.radius &&
+            abs(a.weight - b.weight) < 0.01f
+
+    private fun pagesEqual(a: Page, b: Page): Boolean {
+        if (a.rows.size != b.rows.size) return false
+        for (r in a.rows.indices) {
+            val ra = a.rows[r]
+            val rb = b.rows[r]
+            if (ra.size != rb.size) return false
+            for (c in ra.indices) {
+                if (!keysEqual(ra[c], rb[c])) return false
+            }
+        }
+        return true
+    }
+
+    private fun pickProfileKeyboardToAppend() {
+        val others = store.keyboards().filter { it.id != kb.id }
+        if (others.isEmpty()) {
+            Toast.makeText(this, tr("В профиле пока нет других клавиатур"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val items = others.map { src ->
+            val subParts = mutableListOf(tr("Страниц: {0}", src.letterPages.size))
+            if (src.font != null) subParts.add(src.font!!.substringBeforeLast('.'))
+            SheetItem("⌨", C.GREEN, src.name, subParts.joinToString(" · ")) {
+                ensureSymbols()
+                val firstAddedIdx = kb.letterPages.size
+                val addedLetters = src.letterPages.map { clonePage(it) }
+                if (addedLetters.isNotEmpty()) {
+                    kb.letterPages.addAll(addedLetters)
+                }
+
+                // Append edited ?123 symbol pages from src only if they differ from defaults AND aren't already in kb.symbols
+                val defaultSyms = Defaults.symbolPages()
+                var addedSyms = 0
+                for (sp in src.symbols) {
+                    val isUneditedDefault = defaultSyms.any { pagesEqual(it, sp) }
+                    val alreadyPresent = kb.symbols.any { pagesEqual(it, sp) }
+                    if (!isUneditedDefault && !alreadyPresent) {
+                        kb.symbols.add(clonePage(sp))
+                        addedSyms++
+                    }
+                }
+
+                editSymbols = false
+                letterIdx = firstAddedIdx.coerceIn(0, maxOf(0, kb.letterPages.size - 1))
+                save()
+                renderAll()
+                val msg = if (addedSyms > 0) {
+                    tr("Добавлено страниц: {0} и ?123: {1}", addedLetters.size, addedSyms)
+                } else {
+                    tr("Добавлено страниц из «{0}»: {1}", src.name, addedLetters.size)
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+        showMenuSheet(
+            title = tr("Выбрать клавиатуру из профиля"),
+            subtitle = tr("Будут добавлены все её страницы и изменённые ?123"),
+            items = items
+        )
+    }
+
     private fun isNavRow(row: List<Key>): Boolean = isNavKeyRow(row)
 
     private fun splitRowEdges(row: MutableList<Key>): Triple<MutableList<Key>, MutableList<Key>, MutableList<Key>> {
@@ -818,6 +888,9 @@ class KeyboardEditorActivity : Activity() {
             items = listOf(
                 SheetItem("⌨", C.BLUE, tr("Пустая страница (с ⇧ и ⌫)"), tr("Стандартная сетка с нижними и боковыми кнопками")) {
                     addIt(Defaults.lettersBlank(gc, nm))
+                },
+                SheetItem("📑", C.GREEN, tr("Из другой клавиатуры"), tr("Добавить все страницы из клавиатуры вашего профиля")) {
+                    pickProfileKeyboardToAppend()
                 },
                 SheetItem("🌍", C.CYAN, tr("Выбрать готовую раскладку"), tr("QWERTY, ЙЦУКЕН, греческая, арабская, иврит, кана, IPA…")) {
                     showScriptPresetPicker { preset ->
@@ -1589,7 +1662,7 @@ class KeyboardEditorActivity : Activity() {
             }
             resetFnBtn.textSize = 12.5f
 
-            val hasAnyOverride = kb.customTheme || kb.autoCapStartOverride != -1 || kb.autoCapSentenceOverride != -1 || kb.autoReturnSymOverride != -1 || kb.holdHintModeOverride != -1
+            val hasAnyOverride = kb.customTheme || kb.autoCapStartOverride != -1 || kb.autoCapSentenceOverride != -1 || kb.autoReturnSymOverride != -1 || kb.holdHintModeOverride != -1 || kb.longPressDelayOverride != -1
             if (hasAnyOverride) {
                 val resetStyleBtn = softButton(tr("Вернуть к общим"), C.BLUE) {
                     kb.customTheme = false
@@ -1597,6 +1670,7 @@ class KeyboardEditorActivity : Activity() {
                     kb.autoCapSentenceOverride = -1
                     kb.autoReturnSymOverride = -1
                     kb.holdHintModeOverride = -1
+                    kb.longPressDelayOverride = -1
                     kb.theme = store.globalKeyboardTheme().copy()
                     save()
                     renderAll()
@@ -1767,7 +1841,7 @@ class KeyboardEditorActivity : Activity() {
             addView(groupDivider())
             addView(switchRow(
                 tr("Автовозврат из ?123"),
-                tr("Возврат к буквам после символа (цифры 0–9 остаются)"),
+                tr("Возврат к буквам из ?123 после нажатия пробела"),
                 th.autoReturnFromSymbols
             ) {
                 val next = if (th.autoReturnFromSymbols) 0 else 1
@@ -1806,6 +1880,57 @@ class KeyboardEditorActivity : Activity() {
                 lp(top = 8)
             )
             addView(hintWrap, lp())
+            addView(groupDivider())
+
+            val lpWrap = LinearLayout(this@KeyboardEditorActivity)
+            lpWrap.orientation = LinearLayout.VERTICAL
+            lpWrap.setPadding(dp(14), dp(11), dp(14), dp(12))
+            val curDelay = th.longPressDelayMs.coerceIn(150, 800)
+            val isDelayCustom = kb.longPressDelayOverride != -1
+            lpWrap.addView(
+                seek(tr("Время зажатия клавиш"), 150, 800, curDelay, " " + tr("мс"), { v ->
+                    val snapped = (((v + 5) / 10) * 10).coerceIn(150, 800)
+                    kb.longPressDelayOverride = snapped
+                    if (kb.customTheme) kb.theme.longPressDelayMs = snapped
+                    save()
+                    renderAll()
+                }) { v ->
+                    val snapped = (((v + 5) / 10) * 10).coerceIn(150, 800)
+                    kb.longPressDelayOverride = snapped
+                    if (kb.customTheme) kb.theme.longPressDelayMs = snapped
+                }
+            )
+            lpWrap.addView(
+                label(
+                    if (isDelayCustom) tr("Задано отдельно для этой клавиатуры") else tr("Как в общих настройках"),
+                    12f,
+                    C.MUTED
+                ),
+                lp(top = 2)
+            )
+            val delayPresets = intArrayOf(200, 300, 350, 500)
+            val lpSelIdx = if (!isDelayCustom) 0 else {
+                val pi = delayPresets.indexOf(curDelay)
+                if (pi >= 0) pi + 1 else -1
+            }
+            val lpLabels = mutableListOf(tr("Общие"))
+            for (ms in delayPresets) lpLabels.add("$ms")
+            lpWrap.addView(
+                segmentedControl(lpLabels, lpSelIdx, C.PURPLE) { idx ->
+                    if (idx == 0) {
+                        kb.longPressDelayOverride = -1
+                        if (kb.customTheme) kb.theme.longPressDelayMs = store.globalKeyboardTheme().longPressDelayMs
+                    } else {
+                        val ms = delayPresets[idx - 1]
+                        kb.longPressDelayOverride = ms
+                        if (kb.customTheme) kb.theme.longPressDelayMs = ms
+                    }
+                    save()
+                    renderAll()
+                },
+                lp(top = 8)
+            )
+            addView(lpWrap, lp())
         }, lp(top = 6))
 
         // 1b. Per-keyboard T9 settings

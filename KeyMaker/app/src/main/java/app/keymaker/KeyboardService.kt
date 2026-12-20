@@ -10,6 +10,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -31,6 +32,7 @@ import android.view.textservice.TextServicesManager
 import android.widget.BaseAdapter
 import android.widget.FrameLayout
 import android.widget.GridView
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -335,7 +337,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
                                 vibrate(holder.visual, true)
                             }
                             st.longR = r
-                            handler.postDelayed(r, 350L)
+                            handler.postDelayed(r, activeTheme.longPressDelayMs.coerceIn(150, 800).toLong())
                         }
                     }
                     return true
@@ -453,12 +455,35 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
     private var panel = 0
     private var emojiCat = -1
 
-    private val clips = ArrayList<String>()
     private val handler = Handler(Looper.getMainLooper())
     private var activePop: View? = null
     private var previewPop: View? = null
     private var hidePreviewR: Runnable? = null
     private var headroomPx: Int = 0
+    private var quickPasteText: String? = null
+    private var quickPasteTimeMs: Long = 0L
+    private var lastSeenClipText: String? = null
+    private var lastSeenClipTs: Long = 0L
+    private var clipPanelScrollY: Int = 0
+    private var emojiSearchMode: Boolean = false
+    private var emojiSearchQuery: String = ""
+    private var translateMode: Boolean = false
+    private var translateQuery: String = ""
+    private var translateAppliedText: String = ""
+    private var translateAppliedLen: Int = 0
+    private var translateBusy: Boolean = false
+    private var translateError: String? = null
+    private val translateExecutor = Executors.newSingleThreadExecutor()
+    private val translateGen = AtomicLong(0L)
+    private var translateDebounceR: Runnable? = null
+    private val listNumPrefixRe = Regex("^\\d+[.)]\\s+$")
+
+    // Smart MRU globe cycling state
+    private var mruCycleSnapshot: List<String> = emptyList()
+    private var mruCyclePos: Int = 0
+    private var mruCycleLastTapMs: Long = 0L
+    private var mruPendingCommitId: String? = null
+    private val mruCommitTask = Runnable { commitPendingMruKeyboard() }
 
     // T9 state
     private var currentWord = ""
@@ -468,7 +493,8 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
     private var currentAutoCorrect: String? = null
     private var currentLiteralTyped: String? = null
     private var currentReplacePrevWord: String? = null
-    private var currentLayoutFix: String? = null
+    private var currentSnippetTrigger: String? = null
+    private var currentSnippetExpansion: String? = null
     private var currentIsNextWord: Boolean = false
     private var toolbarForcedOnNextWord: Boolean = false
     private var currentWordTaps = ArrayList<TouchTap>(16)
@@ -491,7 +517,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         t9 = T9Engine(this, store)
         headroomPx = dp(86)
         cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-        cm.addPrimaryClipChangedListener { grabClip() }
+        cm.addPrimaryClipChangedListener { grabClip(triggerQuickPaste = true, forceQuickPaste = true) }
     }
 
     override fun onTrimMemory(level: Int) {
@@ -501,6 +527,8 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
                 level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
             Store.trimMemory(aggressive)
             T9Engine.trimSharedCaches(aggressive)
+            EmojiCatalog.trimSearchCache(aggressive)
+            GeminiTranslator.trimCache(aggressive)
         }
     }
 
@@ -508,15 +536,31 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         super.onLowMemory()
         Store.trimMemory(aggressive = true)
         T9Engine.trimSharedCaches(aggressive = true)
+        EmojiCatalog.trimSearchCache(aggressive = true)
+        GeminiTranslator.trimCache(aggressive = true)
+    }
+
+    private fun commitPendingMruKeyboard() {
+        handler.removeCallbacks(mruCommitTask)
+        val pending = mruPendingCommitId
+        mruPendingCommitId = null
+        mruCycleSnapshot = emptyList()
+        mruCyclePos = 0
+        if (pending != null) {
+            store.recordKeyboardUsed(pending)
+        }
     }
 
     override fun onDestroy() {
+        commitPendingMruKeyboard()
         dismissPop()
         hideKeyPreview(0L)
         closeSpellSession()
         t9.flushLearned()
         predictGen.incrementAndGet()
         predictExecutor.shutdownNow()
+        translateGen.incrementAndGet()
+        translateExecutor.shutdownNow()
         handler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
@@ -700,16 +744,39 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         }
     }
 
-    private fun grabClip() {
+    private fun grabClip(triggerQuickPaste: Boolean = false, forceQuickPaste: Boolean = false) {
         try {
-            val t = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
-            if (!t.isNullOrBlank()) {
-                clips.remove(t)
-                clips.add(0, t)
-                if (clips.size > 30) clips.removeAt(30)
+            val clip = cm.primaryClip ?: return
+            if (clip.itemCount <= 0) return
+            val t = clip.getItemAt(0)?.coerceToText(this)?.toString()
+            if (t.isNullOrBlank()) return
+            val ts = if (Build.VERSION.SDK_INT >= 26) clip.description?.timestamp ?: 0L else 0L
+            val isNew = forceQuickPaste || (t != lastSeenClipText) || (ts > 0L && ts != lastSeenClipTs)
+            if (isNew) {
+                lastSeenClipText = t
+                if (ts > 0L) lastSeenClipTs = ts
+                store.addClipEntry(t)
+                if (triggerQuickPaste) {
+                    quickPasteText = t
+                    quickPasteTimeMs = SystemClock.uptimeMillis()
+                    handler.post {
+                        if (::topStrip.isInitialized && panel == 0) renderTopStrip()
+                        if (::bodyHost.isInitialized && panel == 2) render()
+                    }
+                }
             }
         } catch (_: Exception) {
         }
+    }
+
+    private fun hasActiveQuickPaste(): Boolean {
+        val qp = quickPasteText ?: return false
+        if (qp.isBlank()) return false
+        if (SystemClock.uptimeMillis() - quickPasteTimeMs > 1_800_000L) {
+            quickPasteText = null
+            return false
+        }
+        return true
     }
 
     override fun onEvaluateFullscreenMode(): Boolean = false
@@ -745,6 +812,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         frame.addView(overlay, FrameLayout.LayoutParams(MATCH, MATCH))
 
         load()
+        grabClip(triggerQuickPaste = true)
         updateAutoCaps(renderIfChanged = false)
         render()
         refreshT9()
@@ -757,19 +825,29 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         manualShiftOff = false
         currentWordTaps.clear()
         toolbarForcedOnNextWord = false
+        grabClip(triggerQuickPaste = true)
         val isNoteFastSwitch = info?.extras?.getBoolean("km_note_editor", false) == true
         if (::root.isInitialized && isNoteFastSwitch && touchSurface != null && panel == 0 && kb != null &&
             store.t9Version() == loadedT9Ver
         ) {
             // Instant zero-rebuild path when switching pages/cells inside NoteEditorActivity:
             // NEVER destroy TouchKeyboardSurface or cancel active fingers mid-typing!
-            if (shift == 1) shift = 0
-            updateAutoCaps(renderIfChanged = true)
+            kb?.let { curKb ->
+                store.keyboards().firstOrNull { it.id == curKb.id }?.let { freshKb ->
+                    kb = freshKb
+                    activeTheme = store.effectiveTheme(freshKb)
+                }
+            }
+            updateAutoCaps(renderIfChanged = false)
+            refreshShiftInPlace()
             refreshT9()
             return
         }
         dismissPop()
         hideKeyPreview(0L)
+        emojiSearchMode = false
+        emojiSearchQuery = ""
+        exitTranslateMode(rerender = false)
         if (::root.isInitialized) {
             panel = 0
             mode = 0
@@ -794,12 +872,17 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         } else {
             touchSurface?.cancelAllPointers()
         }
+        commitPendingMruKeyboard()
         t9.flushLearned()
         lastAutoCorrect = null
         super.onFinishInputView(finishingInput)
     }
 
     override fun onWindowHidden() {
+        emojiSearchMode = false
+        emojiSearchQuery = ""
+        exitTranslateMode(rerender = false)
+        commitPendingMruKeyboard()
         dismissPop()
         hideKeyPreview(0L)
         touchSurface?.cancelAllPointers()
@@ -857,11 +940,25 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
     }
 
     private fun shouldAutoCapitalize(): Boolean {
+        if (emojiSearchMode) return false
+        if (translateMode) {
+            if (!activeTheme.autoCapStart && !activeTheme.autoCapSentence) return false
+            if (mode != 0 || panel != 0) return false
+            if (translateQuery.isEmpty()) return activeTheme.autoCapStart
+            val tq = translateQuery
+            if (tq.endsWith("\n")) return activeTheme.autoCapStart || activeTheme.autoCapSentence
+            if (activeTheme.autoCapSentence && tq.endsWith(" ")) {
+                var i = tq.length - 1
+                while (i >= 0 && tq[i] == ' ') i--
+                if (i >= 0 && (tq[i] == '.' || tq[i] == '!' || tq[i] == '?' || tq[i] == '…')) return true
+            }
+            return false
+        }
         if (!activeTheme.autoCapStart && !activeTheme.autoCapSentence) return false
         if (mode != 0 || panel != 0) return false
         if (!isAutoCapEligibleField()) return false
         val ic = currentInputConnection ?: return activeTheme.autoCapStart
-        val before = ic.getTextBeforeCursor(24, 0)?.toString() ?: ""
+        val before = try { ic.getTextBeforeCursor(48, 0)?.toString() ?: "" } catch (_: Exception) { "" }
         val noCapStart = currentInputEditorInfo?.extras?.getBoolean("km_no_auto_cap_start", false) == true
 
         // Start of text (empty field or only whitespace/newlines before cursor)
@@ -870,8 +967,18 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             return activeTheme.autoCapStart
         }
 
-        // Start of a new line after Enter
-        if (before.endsWith("\n")) {
+        // Start of a new line after Enter (including indented empty lines)
+        val lineBefore = before.substringAfterLast('\n')
+        if (lineBefore.isEmpty() || lineBefore.all { it == ' ' || it == '\t' }) {
+            return activeTheme.autoCapStart || activeTheme.autoCapSentence
+        }
+
+        // Start of a list item (bullet "• ", checklist "☐ " / "☑ ", dash "- ", or numbered "1. " / "2) ")
+        val lineTrim = lineBefore.trimStart(' ', '\t')
+        if (lineTrim == "• " || lineTrim == "- " || lineTrim == "— " || lineTrim == "– " ||
+            lineTrim == "☐ " || lineTrim == "☑ " ||
+            (lineTrim.endsWith(" ") && listNumPrefixRe.matches(lineTrim))
+        ) {
             return activeTheme.autoCapStart || activeTheme.autoCapSentence
         }
 
@@ -879,7 +986,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         if (activeTheme.autoCapSentence && (before.endsWith(" ") || before.endsWith("\t"))) {
             var i = before.length - 1
             while (i >= 0 && (before[i] == ' ' || before[i] == '\t')) i--
-            // Allow closing quotes/brackets between punctuation and space, e.g. «Привет.» 
+            // Allow closing quotes/brackets between punctuation and space, e.g. «Привет.»
             while (i >= 0 && (before[i] == '"' || before[i] == '»' || before[i] == ')' || before[i] == '\'')) i--
             if (i >= 0 && (before[i] == '.' || before[i] == '!' || before[i] == '?' || before[i] == '…')) {
                 return true
@@ -915,9 +1022,21 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         return currentWordTaps
     }
 
+    private fun findActiveSnippet(before: String): Pair<String, String>? {
+        val rawTok = t9.extractTrailingToken(before)
+        if (rawTok.isNotEmpty()) {
+            store.lookupSnippet(rawTok)?.let { return rawTok to it }
+        }
+        val word = t9.extractTrailingWord(before)
+        if (word.isNotEmpty() && word != rawTok) {
+            store.lookupSnippet(word)?.let { return word to it }
+        }
+        return null
+    }
+
     private fun refreshT9() {
         if (!::topStrip.isInitialized) return
-        if (!t9Cfg.enabled || panel != 0 || mode != 0 || kb == null) {
+        if (panel != 0 || kb == null || translateMode) {
             currentWord = ""
             currentPrevWord = ""
             currentPrev2Word = ""
@@ -925,7 +1044,8 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             currentAutoCorrect = null
             currentLiteralTyped = null
             currentReplacePrevWord = null
-            currentLayoutFix = null
+            currentSnippetTrigger = null
+            currentSnippetExpansion = null
             currentIsNextWord = false
             renderTopStrip()
             return
@@ -934,6 +1054,44 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         val ic = currentInputConnection
         val before = try { ic?.getTextBeforeCursor(128, 0)?.toString() ?: "" } catch (_: Exception) { "" }
         val after = try { ic?.getTextAfterCursor(1, 0)?.toString() ?: "" } catch (_: Exception) { "" }
+        val midToken = after.isNotEmpty() && !Character.isWhitespace(after.codePointAt(0))
+
+        // 1. Instant 0ms Snippet detection (works in BOTH abc and ?123, with letters/symbols/digits, even if T9 is off!)
+        val snipMatch = if (!midToken) findActiveSnippet(before) else null
+        if (snipMatch != null) {
+            predictGen.incrementAndGet()
+            cachedPredKey = ""
+            cachedPredResult = null
+            currentSnippetTrigger = snipMatch.first
+            currentSnippetExpansion = snipMatch.second
+            currentWord = snipMatch.first
+            currentPrevWord = ""
+            currentPrev2Word = ""
+            currentSuggestions = listOf(snipMatch.second)
+            currentAutoCorrect = snipMatch.second
+            currentLiteralTyped = snipMatch.first
+            currentReplacePrevWord = null
+            currentIsNextWord = false
+            toolbarForcedOnNextWord = false
+            renderTopStrip()
+            return
+        }
+        currentSnippetTrigger = null
+        currentSnippetExpansion = null
+
+        if (!t9Cfg.enabled || mode != 0) {
+            currentWord = ""
+            currentPrevWord = ""
+            currentPrev2Word = ""
+            currentSuggestions = emptyList()
+            currentAutoCorrect = null
+            currentLiteralTyped = null
+            currentReplacePrevWord = null
+            currentIsNextWord = false
+            renderTopStrip()
+            return
+        }
+
         val midWord = after.isNotEmpty() && t9.isWordChar(after.codePointAt(0))
         val word = if (midWord) "" else t9.extractTrailingWord(before)
         val (prev2, prev) = if (midWord) ("" to "") else t9.extractPreviousTwoWords(before)
@@ -950,7 +1108,6 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             currentAutoCorrect = null
             currentLiteralTyped = null
             currentReplacePrevWord = null
-            currentLayoutFix = null
             if (t9Cfg.nextWordPredict && !toolbarForcedOnNextWord && prev.isNotEmpty() &&
                 (before.endsWith(" ") || before.endsWith("\t"))
             ) {
@@ -1024,7 +1181,6 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
                     currentAutoCorrect = if (t9Cfg.autoCorrect) res.autoCorrect else null
                     currentLiteralTyped = res.literalTyped
                     currentReplacePrevWord = res.replacePrevWord
-                    currentLayoutFix = res.layoutFix
                     currentIsNextWord = false
                     renderTopStrip()
                 }
@@ -1034,18 +1190,30 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
     }
 
     private fun applySuggestion(suggestion: String, appendSpace: Boolean = true, isLiteralKeep: Boolean = false) {
+        commitPendingMruKeyboard()
+        quickPasteText = null
         val ic = currentInputConnection ?: return
         val before = ic.getTextBeforeCursor(128, 0)?.toString() ?: ""
+        val snipTrig = currentSnippetTrigger
+        val snipExp = currentSnippetExpansion
+        val isSnippetApply = snipTrig != null && snipExp != null &&
+            before.endsWith(snipTrig, ignoreCase = true) &&
+            (suggestion == snipExp || isLiteralKeep)
+
         val word = t9.extractTrailingWord(before)
         val (prev2, prev) = t9.extractPreviousTwoWords(before)
         val tapsSnap = activeTapsFor(word)?.toList()
-        val isPairReplace = !isLiteralKeep &&
+        val isPairReplace = !isSnippetApply && !isLiteralKeep &&
             currentReplacePrevWord != null &&
             suggestion.equals(currentReplacePrevWord, ignoreCase = true) &&
             prev.isNotEmpty()
 
         val toCommit = if (appendSpace) "$suggestion " else suggestion
-        if (isPairReplace) {
+        if (isSnippetApply) {
+            ic.deleteSurroundingText(snipTrig!!.length, 0)
+            ic.commitText(toCommit, 1)
+            lastAutoCorrect = if (!isLiteralKeep && t9Cfg.undoAutoCorrectOnBackspace) AutoCorrectUndo(snipTrig, toCommit, prev) else null
+        } else if (isPairReplace) {
             var delLen = word.length
             var idx = before.length - word.length
             while (idx > 0 && !t9.isWordChar(before.codePointBefore(idx))) {
@@ -1066,10 +1234,14 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             lastAutoCorrect = null
         }
 
+        currentSnippetTrigger = null
+        currentSnippetExpansion = null
         manualShiftOff = false
         currentWordTaps.clear()
         toolbarForcedOnNextWord = false
-        if (isLiteralKeep) {
+        if (isSnippetApply) {
+            // Snippets never pollute learned words or rejection list
+        } else if (isLiteralKeep) {
             t9.markRejected(suggestion, prev)
             if (t9Cfg.learn) {
                 t9.learnWord(
@@ -1164,10 +1336,23 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             return
         }
         val th = activeTheme
-        val showSuggestions = t9Cfg.enabled && panel == 0 && mode == 0 && (currentSuggestions.isNotEmpty() || currentLiteralTyped != null)
+        if (translateMode && panel == 0) {
+            topStrip.visibility = View.VISIBLE
+            topStrip.addView(translateBar(k, th), FrameLayout.LayoutParams(MATCH, WRAP))
+            return
+        }
+        if (emojiSearchMode && panel == 0) {
+            topStrip.visibility = View.VISIBLE
+            topStrip.addView(emojiSearchBar(k, th), FrameLayout.LayoutParams(MATCH, WRAP))
+            return
+        }
+        val hasSnippet = panel == 0 && currentSnippetExpansion != null
+        val showQuickPaste = !hasSnippet && panel == 0 && hasActiveQuickPaste()
+        val showSuggestions = hasSnippet || (!showQuickPaste && t9Cfg.enabled && panel == 0 && mode == 0 &&
+            (currentSuggestions.isNotEmpty() || currentLiteralTyped != null))
         val hasMultiPages = panel == 0 && ((mode == 0 && k.letterPages.size > 1) || (mode == 1 && k.symbols.size > 1))
 
-        if (!th.toolbar && !showSuggestions && !hasMultiPages) {
+        if (!th.toolbar && !showQuickPaste && !showSuggestions && !hasMultiPages) {
             topStrip.visibility = View.GONE
             return
         }
@@ -1175,7 +1360,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         if (showSuggestions) {
             topStrip.addView(suggestionBar(k, th), FrameLayout.LayoutParams(MATCH, dp(40)))
         } else {
-            topStrip.addView(toolbar(k, th), FrameLayout.LayoutParams(MATCH, dp(40)))
+            topStrip.addView(toolbar(k, th, showQuickPaste), FrameLayout.LayoutParams(MATCH, dp(40)))
         }
     }
 
@@ -1217,7 +1402,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         val autoTarget = currentAutoCorrect
 
         fun dispLabel(w: String): String =
-            if (currentLayoutFix != null && w.equals(currentLayoutFix, ignoreCase = true)) "⇄ $w" else w
+            if (currentSnippetExpansion != null && w == currentSnippetExpansion) "⚡ $w" else w
 
         if (lit != null) {
             slots.add(Triple("«$lit»", lit, 1))
@@ -1310,14 +1495,14 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         return row
     }
 
-    private fun toolbar(k: Keyboard, th: Theme): View {
+    private fun toolbar(k: Keyboard, th: Theme, showQuickPaste: Boolean = false): View {
         val row = LinearLayout(this)
         row.gravity = Gravity.CENTER_VERTICAL
         val fg = if (th.bgImage != null) 0xFFFFFFFF.toInt() else contrast(th.bg)
         fun ic(s: String, act: () -> Unit): TextView {
             val t = TextView(this)
             t.text = s
-            t.textSize = 20f
+            t.textSize = if (showQuickPaste) 18f else 20f
             t.gravity = Gravity.CENTER
             t.setTextColor(fg)
             t.setOnClickListener {
@@ -1326,29 +1511,726 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             }
             return t
         }
+        val iconW = if (showQuickPaste) dp(34) else dp(44)
         if (th.toolbar) {
             row.addView(ic("⚙") {
                 startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            }, lp(dp(44), dp(40)))
-            row.addView(ic("📋") { panel = if (panel == 2) 0 else 2; render() }, lp(dp(44), dp(40)))
-            row.addView(ic("☺") { panel = if (panel == 1) 0 else 1; render() }, lp(dp(44), dp(40)))
+            }, lp(iconW, dp(40)))
+            row.addView(ic("📋") { panel = if (panel == 2) 0 else 2; render() }, lp(iconW, dp(40)))
+            row.addView(ic("☺") { panel = if (panel == 1) 0 else 1; render() }, lp(iconW, dp(40)))
+            val trIcon = TextView(this)
+            trIcon.text = "文A"
+            trIcon.textSize = if (showQuickPaste) 14f else 15.5f
+            trIcon.setTypeface(null, Typeface.BOLD)
+            trIcon.gravity = Gravity.CENTER
+            trIcon.setTextColor(fg)
+            trIcon.setOnClickListener {
+                vibrate(trIcon)
+                enterTranslateMode()
+            }
+            row.addView(trIcon, lp(iconW, dp(40)))
         }
+
+        val qp = if (showQuickPaste) quickPasteText else null
+        if (!qp.isNullOrBlank()) {
+            val chip = LinearLayout(this)
+            chip.orientation = LinearLayout.HORIZONTAL
+            chip.gravity = Gravity.CENTER_VERTICAL
+            chip.setPadding(dp(8), dp(3), dp(4), dp(3))
+            val chipBg = blendColor(th.bg, th.accent, 0.22f)
+            val chipStroke = withAlpha(th.accent, 65)
+            chip.background = roundedStroke(chipBg, chipStroke, 14, 1)
+
+            val preview = qp.replace('\n', ' ').replace('\r', ' ').trim()
+            val pasteTv = TextView(this)
+            pasteTv.text = "📋 $preview"
+            pasteTv.textSize = 13f
+            pasteTv.maxLines = 1
+            pasteTv.ellipsize = TextUtils.TruncateAt.END
+            pasteTv.setTextColor(fg)
+            pasteTv.setTypeface(null, Typeface.BOLD)
+            pasteTv.setPadding(0, dp(2), dp(4), dp(2))
+            pasteTv.setOnClickListener {
+                vibrate(pasteTv)
+                currentInputConnection?.commitText(qp, 1)
+                quickPasteText = null
+                manualShiftOff = false
+                if (shift == 1) {
+                    shift = 0
+                    refreshShiftInPlace()
+                }
+                updateAutoCaps(renderIfChanged = true)
+                refreshT9()
+            }
+            chip.addView(pasteTv, LinearLayout.LayoutParams(0, WRAP, 1f))
+
+            val closeBtn = TextView(this)
+            closeBtn.text = "✕"
+            closeBtn.textSize = 12f
+            closeBtn.gravity = Gravity.CENTER
+            closeBtn.setTextColor(fg)
+            closeBtn.alpha = 0.65f
+            closeBtn.setPadding(dp(5), dp(2), dp(5), dp(2))
+            closeBtn.setOnClickListener {
+                vibrate(closeBtn)
+                quickPasteText = null
+                renderTopStrip()
+            }
+            chip.addView(closeBtn, LinearLayout.LayoutParams(WRAP, MATCH))
+
+            val clp = LinearLayout.LayoutParams(0, dp(32), 1f)
+            clp.leftMargin = dp(4)
+            clp.rightMargin = dp(4)
+            row.addView(chip, clp)
+        }
+
         val pageCount = if (mode == 1) k.symbols.size else k.letterPages.size
         val pageIdx = if (mode == 1) symPage else letterPage
         if (panel == 0 && pageCount > 1) {
-            val spacer = View(this)
-            row.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
-            row.addView(ic("◀") { movePage(-1) }, lp(dp(38), dp(40)))
+            if (qp.isNullOrBlank()) {
+                val spacer = View(this)
+                row.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
+            }
+            row.addView(ic("◀") { movePage(-1) }, lp(if (showQuickPaste) dp(28) else dp(38), dp(40)))
             val pageNum = TextView(this)
             pageNum.text = "" + (pageIdx.coerceIn(0, pageCount - 1) + 1) + "/" + pageCount
-            pageNum.textSize = 13f
+            pageNum.textSize = if (showQuickPaste) 11.5f else 13f
             pageNum.gravity = Gravity.CENTER
             pageNum.setTextColor(fg)
             pageNum.alpha = 0.8f
             row.addView(pageNum, lp(WRAP, dp(40)))
-            row.addView(ic("▶") { movePage(1) }, lp(dp(38), dp(40)))
+            row.addView(ic("▶") { movePage(1) }, lp(if (showQuickPaste) dp(28) else dp(38), dp(40)))
         }
         return row
+    }
+
+    // ---------- Inline Gemini Neural Translator ----------
+    private fun enterTranslateMode() {
+        dismissPop()
+        emojiSearchMode = false
+        emojiSearchQuery = ""
+        translateMode = true
+        translateQuery = ""
+        translateAppliedText = ""
+        translateAppliedLen = 0
+        translateBusy = false
+        translateError = null
+        panel = 0
+        updateAutoCaps(renderIfChanged = false)
+        render()
+    }
+
+    private fun exitTranslateMode(rerender: Boolean = true) {
+        translateDebounceR?.let { handler.removeCallbacks(it) }
+        translateDebounceR = null
+        translateGen.incrementAndGet()
+        translateMode = false
+        translateQuery = ""
+        translateAppliedText = ""
+        translateAppliedLen = 0
+        translateBusy = false
+        translateError = null
+        if (rerender && ::root.isInitialized) {
+            updateAutoCaps(renderIfChanged = false)
+            render()
+            refreshT9()
+        }
+    }
+
+    private fun openTranslatorSettingsActivity() {
+        dismissPop()
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra("openTranslatorSettings", true)
+        }
+        startActivity(intent)
+    }
+
+    private fun replaceLiveTranslationAtCursor(newText: String) {
+        val ic = currentInputConnection ?: return
+        ic.beginBatchEdit()
+        try {
+            if (translateAppliedLen > 0) {
+                val before = try { ic.getTextBeforeCursor(translateAppliedLen, 0)?.toString() ?: "" } catch (_: Exception) { "" }
+                if (before == translateAppliedText) {
+                    ic.deleteSurroundingText(translateAppliedLen, 0)
+                }
+            }
+            if (newText.isNotEmpty()) {
+                ic.commitText(newText, 1)
+            }
+            translateAppliedText = newText
+            translateAppliedLen = newText.length
+        } finally {
+            ic.endBatchEdit()
+        }
+    }
+
+    private fun clearLiveTranslation() {
+        translateDebounceR?.let { handler.removeCallbacks(it) }
+        translateDebounceR = null
+        translateGen.incrementAndGet()
+        replaceLiveTranslationAtCursor("")
+        translateQuery = ""
+        translateBusy = false
+        translateError = null
+        updateAutoCaps(renderIfChanged = true)
+        renderTopStrip()
+    }
+
+    private fun scheduleLiveTranslation(delayMs: Long = 460L, commitAfter: Boolean = false) {
+        translateDebounceR?.let { handler.removeCallbacks(it) }
+        translateDebounceR = null
+        val q = translateQuery.trim()
+        if (q.isEmpty()) {
+            translateGen.incrementAndGet()
+            translateBusy = false
+            translateError = null
+            if (translateAppliedLen > 0) replaceLiveTranslationAtCursor("")
+            renderTopStrip()
+            return
+        }
+        val key = store.geminiApiKey()
+        if (key.isEmpty()) {
+            translateBusy = false
+            translateError = tr("Укажите API-ключ Gemini")
+            renderTopStrip()
+            return
+        }
+        val gen = translateGen.incrementAndGet()
+        val srcCode = store.translateSourceLang()
+        val tgtCode = store.translateTargetLang()
+        val mdl = store.geminiModel()
+
+        val task = Runnable {
+            translateDebounceR = null
+            if (!translateMode || translateGen.get() != gen) return@Runnable
+            translateBusy = true
+            translateError = null
+            renderTopStrip()
+            if (translateExecutor.isShutdown) return@Runnable
+            try {
+                translateExecutor.execute {
+                    if (translateGen.get() != gen) return@execute
+                    val res = GeminiTranslator.translate(key, mdl, q, srcCode, tgtCode)
+                    handler.post {
+                        if (!translateMode || translateGen.get() != gen) return@post
+                        translateBusy = false
+                        if (res.text != null) {
+                            translateError = null
+                            replaceLiveTranslationAtCursor(res.text)
+                            if (commitAfter) {
+                                translateAppliedText = ""
+                                translateAppliedLen = 0
+                                translateQuery = ""
+                                updateAutoCaps(renderIfChanged = true)
+                            }
+                        } else {
+                            translateError = res.error ?: tr("Ошибка перевода")
+                        }
+                        renderTopStrip()
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        translateDebounceR = task
+        if (delayMs <= 0L) {
+            handler.post(task)
+        } else {
+            handler.postDelayed(task, delayMs)
+        }
+    }
+
+    private fun finishCurrentTranslatedSentence(appendNewline: Boolean = false) {
+        val q = translateQuery.trim()
+        if (q.isEmpty()) {
+            if (appendNewline) currentInputConnection?.commitText("\n", 1)
+            return
+        }
+        if (translateBusy || translateAppliedText.isEmpty() || translateDebounceR != null) {
+            scheduleLiveTranslation(delayMs = 0L, commitAfter = true)
+            return
+        }
+        if (appendNewline) {
+            currentInputConnection?.commitText("\n", 1)
+        }
+        translateAppliedText = ""
+        translateAppliedLen = 0
+        translateQuery = ""
+        translateError = null
+        updateAutoCaps(renderIfChanged = true)
+        renderTopStrip()
+    }
+
+    private fun translateBar(k: Keyboard, th: Theme): View {
+        val wrap = LinearLayout(this)
+        wrap.orientation = LinearLayout.VERTICAL
+        if (th.bgImage != null) wrap.setBackgroundColor(0x44000000)
+        val fg = if (th.bgImage != null) 0xFFFFFFFF.toInt() else contrast(th.bg)
+        val appLang = I18n.currentCode()
+        val srcCode = store.translateSourceLang()
+        val tgtCode = store.translateTargetLang()
+        val hasKey = store.geminiApiKey().isNotEmpty()
+
+        // Row 1: [←]  [ Source ▾ ]  [ ⇄ ]  [ Target ▾ ]  [ ⚙ ]
+        val langRow = LinearLayout(this)
+        langRow.orientation = LinearLayout.HORIZONTAL
+        langRow.gravity = Gravity.CENTER_VERTICAL
+        langRow.setPadding(dp(4), dp(3), dp(4), dp(2))
+
+        val backBtn = TextView(this)
+        backBtn.text = "←"
+        backBtn.textSize = 20f
+        backBtn.gravity = Gravity.CENTER
+        backBtn.setTextColor(fg)
+        backBtn.setOnClickListener {
+            vibrate(backBtn)
+            exitTranslateMode(rerender = true)
+        }
+        langRow.addView(backBtn, LinearLayout.LayoutParams(dp(34), dp(32)))
+
+        fun langPill(code: String, isSource: Boolean): TextView {
+            val tv = TextView(this)
+            tv.text = GeminiTranslator.labelFor(code, appLang) + " ▾"
+            tv.textSize = 12.5f
+            tv.setTypeface(null, Typeface.BOLD)
+            tv.maxLines = 1
+            tv.ellipsize = TextUtils.TruncateAt.END
+            tv.gravity = Gravity.CENTER
+            tv.setTextColor(fg)
+            tv.setPadding(dp(8), dp(4), dp(8), dp(4))
+            tv.background = roundedStroke(blendColor(th.bg, fg, 0.11f), withAlpha(fg, 22), 11, 1)
+            tv.setOnClickListener {
+                vibrate(tv)
+                showTranslateLangPicker(tv, isSource)
+            }
+            return tv
+        }
+
+        val srcPill = langPill(srcCode, isSource = true)
+        val swapBtn = TextView(this)
+        swapBtn.text = "⇄"
+        swapBtn.textSize = 17f
+        swapBtn.setTypeface(null, Typeface.BOLD)
+        swapBtn.gravity = Gravity.CENTER
+        swapBtn.setTextColor(th.accent)
+        swapBtn.setOnClickListener {
+            vibrate(swapBtn)
+            val newSrc = tgtCode
+            val newTgt = if (srcCode == GeminiTranslator.AUTO_CODE) {
+                if (tgtCode == "ru") "en" else "ru"
+            } else {
+                srcCode
+            }
+            store.setTranslateSourceLang(newSrc)
+            store.setTranslateTargetLang(newTgt)
+            renderTopStrip()
+            if (translateQuery.isNotBlank()) scheduleLiveTranslation(delayMs = 50L)
+        }
+        val tgtPill = langPill(tgtCode, isSource = false)
+
+        val cfgBtn = TextView(this)
+        cfgBtn.text = "⚙"
+        cfgBtn.textSize = 17f
+        cfgBtn.gravity = Gravity.CENTER
+        cfgBtn.setTextColor(fg)
+        cfgBtn.alpha = 0.80f
+        cfgBtn.setOnClickListener {
+            vibrate(cfgBtn)
+            openTranslatorSettingsActivity()
+        }
+
+        langRow.addView(srcPill, LinearLayout.LayoutParams(0, dp(30), 1f).apply { leftMargin = dp(2) })
+        langRow.addView(swapBtn, LinearLayout.LayoutParams(dp(34), dp(30)))
+        langRow.addView(tgtPill, LinearLayout.LayoutParams(0, dp(30), 1f))
+        langRow.addView(cfgBtn, LinearLayout.LayoutParams(dp(34), dp(32)))
+        wrap.addView(langRow, LinearLayout.LayoutParams(MATCH, dp(36)))
+
+        // Row 2: Source input box (or Gemini API key setup prompt if not configured yet)
+        val inputRow = LinearLayout(this)
+        inputRow.orientation = LinearLayout.HORIZONTAL
+        inputRow.gravity = Gravity.CENTER_VERTICAL
+        inputRow.setPadding(dp(6), dp(2), dp(6), dp(4))
+
+        if (!hasKey) {
+            val setupPill = TextView(this)
+            setupPill.text = "🔑  " + tr("Нажмите, чтобы указать API-ключ Gemini")
+            setupPill.textSize = 13f
+            setupPill.setTypeface(null, Typeface.BOLD)
+            setupPill.gravity = Gravity.CENTER
+            setupPill.setTextColor(contrast(th.accent))
+            setupPill.background = rounded(th.accent, 13)
+            setupPill.setPadding(dp(10), dp(6), dp(10), dp(6))
+            setupPill.setOnClickListener {
+                vibrate(setupPill)
+                openTranslatorSettingsActivity()
+            }
+            inputRow.addView(setupPill, LinearLayout.LayoutParams(MATCH, dp(34)))
+        } else {
+            val pill = LinearLayout(this)
+            pill.orientation = LinearLayout.HORIZONTAL
+            pill.gravity = Gravity.CENTER_VERTICAL
+            pill.setPadding(dp(10), dp(3), dp(4), dp(3))
+            val pillBg = blendColor(th.bg, fg, 0.12f)
+            val strokeCol = if (translateError != null) 0xFFE53935.toInt() else withAlpha(th.accent, 65)
+            pill.background = roundedStroke(pillBg, strokeCol, 14, 1)
+
+            val qTv = TextView(this)
+            when {
+                translateError != null -> {
+                    qTv.text = "⚠ $translateError"
+                    qTv.setTextColor(0xFFFF8A80.toInt())
+                    qTv.setOnClickListener {
+                        vibrate(qTv)
+                        if (translateError?.contains("API") == true || translateError?.contains("ключ") == true) {
+                            openTranslatorSettingsActivity()
+                        } else {
+                            scheduleLiveTranslation(delayMs = 0L)
+                        }
+                    }
+                }
+                translateQuery.isEmpty() -> {
+                    qTv.text = tr("Введите текст для перевода…")
+                    qTv.setTextColor(withAlpha(fg, 58))
+                }
+                else -> {
+                    val tail = if (translateBusy) " ⏳" else "|"
+                    qTv.text = "$translateQuery$tail"
+                    qTv.setTextColor(fg)
+                    qTv.setTypeface(null, Typeface.BOLD)
+                }
+            }
+            qTv.textSize = 14f
+            qTv.maxLines = 1
+            qTv.ellipsize = TextUtils.TruncateAt.START
+            pill.addView(qTv, LinearLayout.LayoutParams(0, WRAP, 1f))
+
+            if (translateQuery.isNotEmpty()) {
+                val clr = TextView(this)
+                clr.text = "✕"
+                clr.textSize = 13.5f
+                clr.gravity = Gravity.CENTER
+                clr.setTextColor(fg)
+                clr.alpha = 0.70f
+                clr.setPadding(dp(6), dp(2), dp(6), dp(2))
+                clr.setOnClickListener {
+                    vibrate(clr)
+                    clearLiveTranslation()
+                }
+                pill.addView(clr, LinearLayout.LayoutParams(WRAP, MATCH))
+
+                val doneBtn = TextView(this)
+                doneBtn.text = "✓"
+                doneBtn.textSize = 15f
+                doneBtn.setTypeface(null, Typeface.BOLD)
+                doneBtn.gravity = Gravity.CENTER
+                doneBtn.setTextColor(contrast(th.accent))
+                doneBtn.background = rounded(th.accent, 10)
+                doneBtn.setPadding(dp(9), dp(2), dp(9), dp(2))
+                doneBtn.setOnClickListener {
+                    vibrate(doneBtn)
+                    finishCurrentTranslatedSentence(appendNewline = false)
+                }
+                pill.addView(doneBtn, LinearLayout.LayoutParams(WRAP, dp(26)).apply { leftMargin = dp(2) })
+            }
+            inputRow.addView(pill, LinearLayout.LayoutParams(MATCH, dp(34)))
+        }
+        wrap.addView(inputRow, LinearLayout.LayoutParams(MATCH, dp(40)))
+        return wrap
+    }
+
+    private fun showTranslateLangPicker(anchor: View, isSource: Boolean) {
+        dismissPop()
+        hideKeyPreview(0L)
+
+        val appLang = I18n.currentCode()
+        val currentCode = if (isSource) store.translateSourceLang() else store.translateTargetLang()
+        val sortedLangs = GeminiTranslator.sortedAlphabetically(appLang)
+        val recents = store.recentTranslateLangs().mapNotNull { GeminiTranslator.findLang(it) }
+
+        val sw = resources.displayMetrics.widthPixels
+        val pad = dp(8)
+        val w = minOf(dp(310), maxOf(dp(220), sw - dp(16)))
+        val innerW = w - pad * 2
+
+        val container = LinearLayout(this)
+        container.orientation = LinearLayout.VERTICAL
+        container.setPadding(pad, pad, pad, pad)
+        container.background = rounded(0xFF232732.toInt(), 16)
+        container.isClickable = true
+
+        val head = LinearLayout(this)
+        head.orientation = LinearLayout.HORIZONTAL
+        head.gravity = Gravity.CENTER_VERTICAL
+        val title = TextView(this)
+        title.text = (if (isSource) tr("Язык ввода") else tr("Язык перевода")) + " (${sortedLangs.size})"
+        title.textSize = 13.5f
+        title.setTypeface(null, Typeface.BOLD)
+        title.setTextColor(0xFFFFFFFF.toInt())
+        title.setPadding(dp(6), 0, dp(4), 0)
+        head.addView(title, LinearLayout.LayoutParams(0, WRAP, 1f))
+
+        val close = TextView(this)
+        close.text = "✕"
+        close.textSize = 16f
+        close.setTextColor(0xFFAEB6C8.toInt())
+        close.gravity = Gravity.CENTER
+        close.setOnClickListener { dismissPop() }
+        head.addView(close, LinearLayout.LayoutParams(dp(32), dp(32)))
+        container.addView(head, LinearLayout.LayoutParams(innerW, dp(34)))
+
+        fun pickLang(code: String) {
+            dismissPop()
+            if (isSource) {
+                store.setTranslateSourceLang(code)
+            } else {
+                store.setTranslateTargetLang(code)
+            }
+            renderTopStrip()
+            if (translateQuery.isNotBlank()) scheduleLiveTranslation(delayMs = 50L)
+        }
+
+        val acc = activeTheme.accent
+        val accFg = contrast(acc)
+
+        if (recents.isNotEmpty() || isSource) {
+            val recHs = HorizontalScrollView(this)
+            recHs.isHorizontalScrollBarEnabled = false
+            val recRow = LinearLayout(this)
+            recRow.orientation = LinearLayout.HORIZONTAL
+            recRow.setPadding(0, dp(2), 0, dp(4))
+            if (isSource) {
+                val sel = currentCode == GeminiTranslator.AUTO_CODE
+                val chip = TextView(this)
+                chip.text = "✨ " + tr("Авто")
+                chip.textSize = 12f
+                chip.setTypeface(null, Typeface.BOLD)
+                chip.setTextColor(if (sel) accFg else 0xFFFFFFFF.toInt())
+                chip.setPadding(dp(10), dp(5), dp(10), dp(5))
+                chip.background = rounded(if (sel) acc else 0xFF343947.toInt(), 10)
+                chip.setOnClickListener { vibrate(chip); pickLang(GeminiTranslator.AUTO_CODE) }
+                recRow.addView(chip, LinearLayout.LayoutParams(WRAP, WRAP).apply { rightMargin = dp(5) })
+            }
+            for (rl in recents.take(6)) {
+                val sel = rl.code == currentCode
+                val chip = TextView(this)
+                chip.text = rl.displayName(appLang)
+                chip.textSize = 12f
+                chip.setTypeface(null, if (sel) Typeface.BOLD else Typeface.NORMAL)
+                chip.setTextColor(if (sel) accFg else 0xFFDDE3F2.toInt())
+                chip.setPadding(dp(10), dp(5), dp(10), dp(5))
+                chip.background = rounded(if (sel) acc else 0xFF343947.toInt(), 10)
+                chip.setOnClickListener { vibrate(chip); pickLang(rl.code) }
+                recRow.addView(chip, LinearLayout.LayoutParams(WRAP, WRAP).apply { rightMargin = dp(5) })
+            }
+            recHs.addView(recRow)
+            container.addView(recHs, LinearLayout.LayoutParams(innerW, WRAP))
+        }
+
+        val sv = ScrollView(this)
+        sv.isVerticalScrollBarEnabled = true
+        val listCol = LinearLayout(this)
+        listCol.orientation = LinearLayout.VERTICAL
+
+        val letterAnchors = LinkedHashMap<Char, View>()
+        for (lang in sortedLangs) {
+            val disp = lang.displayName(appLang)
+            val firstCh = disp.firstOrNull()?.uppercaseChar() ?: '#'
+            val isSel = lang.code == currentCode
+
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = Gravity.CENTER_VERTICAL
+            row.setPadding(dp(10), dp(8), dp(10), dp(8))
+            row.background = rounded(if (isSel) acc else 0xFF303543.toInt(), 9)
+
+            val nameTv = TextView(this)
+            nameTv.text = (if (isSel) "✓ " else "") + disp
+            nameTv.textSize = 14f
+            nameTv.setTypeface(null, if (isSel) Typeface.BOLD else Typeface.NORMAL)
+            nameTv.setTextColor(if (isSel) accFg else 0xFFFFFFFF.toInt())
+            nameTv.maxLines = 1
+            nameTv.ellipsize = TextUtils.TruncateAt.END
+            row.addView(nameTv, LinearLayout.LayoutParams(0, WRAP, 1f))
+
+            if (lang.nativeName != disp) {
+                val natTv = TextView(this)
+                natTv.text = lang.nativeName
+                natTv.textSize = 11.5f
+                natTv.setTextColor(if (isSel) withAlpha(accFg, 78) else 0xFF9AA3B8.toInt())
+                natTv.maxLines = 1
+                natTv.ellipsize = TextUtils.TruncateAt.END
+                natTv.setPadding(dp(6), 0, 0, 0)
+                row.addView(natTv, LinearLayout.LayoutParams(WRAP, WRAP))
+            }
+
+            row.setOnClickListener {
+                vibrate(row)
+                pickLang(lang.code)
+            }
+            if (!letterAnchors.containsKey(firstCh)) {
+                letterAnchors[firstCh] = row
+            }
+            listCol.addView(row, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(4) })
+        }
+
+        val azHs = HorizontalScrollView(this)
+        azHs.isHorizontalScrollBarEnabled = false
+        val azRow = LinearLayout(this)
+        azRow.orientation = LinearLayout.HORIZONTAL
+        azRow.setPadding(0, dp(2), 0, dp(4))
+        for ((ch, targetView) in letterAnchors) {
+            val lb = TextView(this)
+            lb.text = ch.toString()
+            lb.textSize = 12f
+            lb.setTypeface(null, Typeface.BOLD)
+            lb.gravity = Gravity.CENTER
+            lb.setTextColor(0xFFD6DCEB.toInt())
+            lb.background = rounded(0xFF2E3342.toInt(), 7)
+            lb.setOnClickListener {
+                vibrate(lb)
+                sv.smoothScrollTo(0, targetView.top)
+            }
+            azRow.addView(lb, LinearLayout.LayoutParams(dp(26), dp(26)).apply { rightMargin = dp(4) })
+        }
+        azHs.addView(azRow)
+        container.addView(azHs, LinearLayout.LayoutParams(innerW, WRAP))
+
+        sv.addView(listCol, LinearLayout.LayoutParams(innerW, WRAP))
+        val maxListH = (panelHeight(activeTheme) - dp(16)).coerceIn(dp(170), dp(280))
+        container.addView(sv, LinearLayout.LayoutParams(innerW, maxListH))
+
+        val unspec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        val wSpec = View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY)
+        container.measure(wSpec, unspec)
+        val h = container.measuredHeight.coerceAtMost(frame.height - dp(12)).coerceAtLeast(dp(180))
+
+        val fl0 = IntArray(2)
+        frame.getLocationOnScreen(fl0)
+        val loc = IntArray(2)
+        anchor.getLocationOnScreen(loc)
+        val x = (loc[0] + anchor.width / 2 - w / 2).coerceIn(dp(8), maxOf(dp(8), sw - w - dp(8)))
+        val y = (fl0[1] + frame.height - h - dp(8)).coerceAtLeast(fl0[1] + dp(4))
+        showPopView(container, x, y, w, h, true)
+    }
+
+    private fun emojiSearchBar(k: Keyboard, th: Theme): View {
+        val wrap = LinearLayout(this)
+        wrap.orientation = LinearLayout.VERTICAL
+        if (th.bgImage != null) wrap.setBackgroundColor(0x44000000)
+        val fg = if (th.bgImage != null) 0xFFFFFFFF.toInt() else contrast(th.bg)
+
+        // Row 1: [←]  [ 🔍 query |     ✕ ]
+        val bar = LinearLayout(this)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.gravity = Gravity.CENTER_VERTICAL
+        bar.setPadding(dp(4), dp(3), dp(6), dp(3))
+
+        val backBtn = TextView(this)
+        backBtn.text = "←"
+        backBtn.textSize = 20f
+        backBtn.gravity = Gravity.CENTER
+        backBtn.setTextColor(fg)
+        backBtn.setOnClickListener {
+            vibrate(backBtn)
+            emojiSearchMode = false
+            emojiSearchQuery = ""
+            panel = 1
+            render()
+        }
+        bar.addView(backBtn, LinearLayout.LayoutParams(dp(36), dp(34)))
+
+        val pill = LinearLayout(this)
+        pill.orientation = LinearLayout.HORIZONTAL
+        pill.gravity = Gravity.CENTER_VERTICAL
+        pill.setPadding(dp(10), dp(4), dp(6), dp(4))
+        val pillBg = blendColor(th.bg, fg, 0.12f)
+        pill.background = roundedStroke(pillBg, withAlpha(th.accent, 65), 14, 1)
+
+        val qTv = TextView(this)
+        if (emojiSearchQuery.isEmpty()) {
+            qTv.text = "🔍 " + tr("Поиск эмодзи…")
+            qTv.setTextColor(withAlpha(fg, 58))
+        } else {
+            qTv.text = "🔍 $emojiSearchQuery|"
+            qTv.setTextColor(fg)
+            qTv.setTypeface(null, Typeface.BOLD)
+        }
+        qTv.textSize = 14f
+        qTv.maxLines = 1
+        qTv.ellipsize = TextUtils.TruncateAt.START
+        pill.addView(qTv, LinearLayout.LayoutParams(0, WRAP, 1f))
+
+        if (emojiSearchQuery.isNotEmpty()) {
+            val clr = TextView(this)
+            clr.text = "✕"
+            clr.textSize = 14f
+            clr.gravity = Gravity.CENTER
+            clr.setTextColor(fg)
+            clr.alpha = 0.72f
+            clr.setPadding(dp(6), dp(2), dp(6), dp(2))
+            clr.setOnClickListener {
+                vibrate(clr)
+                emojiSearchQuery = ""
+                renderTopStrip()
+            }
+            pill.addView(clr, LinearLayout.LayoutParams(WRAP, MATCH))
+        }
+        bar.addView(pill, LinearLayout.LayoutParams(0, dp(34), 1f).apply { leftMargin = dp(4) })
+        wrap.addView(bar, LinearLayout.LayoutParams(MATCH, dp(40)))
+
+        // Row 2: Horizontal scrollable matching emojis
+        val results: List<String> = if (emojiSearchQuery.isBlank()) {
+            val rec = store.recentEmojis()
+            if (rec.isNotEmpty()) rec else EmojiCatalog.emojisFor(this, "smileys", emptyList()).take(32)
+        } else {
+            EmojiCatalog.search(this, emojiSearchQuery, 48)
+        }
+
+        val resBox = FrameLayout(this)
+        if (results.isEmpty()) {
+            val noRes = TextView(this)
+            noRes.text = tr("Эмодзи не найдены")
+            noRes.textSize = 13f
+            noRes.setTextColor(fg)
+            noRes.alpha = 0.65f
+            noRes.gravity = Gravity.CENTER
+            resBox.addView(noRes, FrameLayout.LayoutParams(MATCH, dp(44)))
+        } else {
+            val hs = HorizontalScrollView(this)
+            hs.isHorizontalScrollBarEnabled = false
+            val emRow = LinearLayout(this)
+            emRow.orientation = LinearLayout.HORIZONTAL
+            emRow.gravity = Gravity.CENTER_VERTICAL
+            emRow.setPadding(dp(4), 0, dp(4), 0)
+            for (em in results) {
+                val tv = TextView(this)
+                tv.text = em
+                tv.textSize = 26f
+                tv.gravity = Gravity.CENTER
+                tv.setPadding(dp(8), dp(2), dp(8), dp(2))
+                tv.setOnClickListener {
+                    vibrate(tv)
+                    dismissPop()
+                    currentInputConnection?.commitText(em, 1)
+                    store.addRecentEmoji(em)
+                }
+                tv.setOnLongClickListener {
+                    val tones = EmojiCatalog.skinToneVariants(em)
+                    if (tones != null) {
+                        vibrate(tv, true)
+                        showEmojiTonePop(tv, tones)
+                        true
+                    } else false
+                }
+                emRow.addView(tv, LinearLayout.LayoutParams(WRAP, dp(44)))
+            }
+            hs.addView(emRow)
+            resBox.addView(hs, FrameLayout.LayoutParams(MATCH, dp(44)))
+        }
+        wrap.addView(resBox, LinearLayout.LayoutParams(MATCH, dp(44)))
+        return wrap
     }
 
     private fun panelHeight(th: Theme): Int = (dp(th.keyHeight) + dp(th.rowGap)) * 4
@@ -1411,7 +2293,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         val box = LinearLayout(this)
         box.orientation = LinearLayout.VERTICAL
 
-        // Top category bar (Gboard-style: ← button + 10 category tabs across the top)
+        // Top category bar (← button + 10 category tabs across the top)
         val catBar = LinearLayout(this)
         catBar.orientation = LinearLayout.HORIZONTAL
         catBar.gravity = Gravity.CENTER_VERTICAL
@@ -1432,14 +2314,41 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         catBar.addView(backBtn, LinearLayout.LayoutParams(dp(36), dp(36)))
 
         val tabViews = ArrayList<TextView>(EmojiCatalog.CATEGORIES.size)
+        val searchRow = LinearLayout(this)
+        searchRow.orientation = LinearLayout.HORIZONTAL
+        searchRow.gravity = Gravity.CENTER_VERTICAL
+        searchRow.setPadding(dp(8), dp(2), dp(8), dp(4))
+
+        val searchBtn = TextView(this)
+        searchBtn.text = "🔍  " + tr("Поиск эмодзи…")
+        searchBtn.textSize = 13f
+        searchBtn.setTextColor(withAlpha(fg, 76))
+        searchBtn.gravity = Gravity.CENTER_VERTICAL
+        searchBtn.setPadding(dp(12), dp(6), dp(12), dp(6))
+        searchBtn.background = roundedStroke(blendColor(th.bg, fg, 0.10f), withAlpha(fg, 22), 14, 1)
+        searchBtn.setOnClickListener {
+            vibrate(searchBtn)
+            dismissPop()
+            emojiSearchMode = true
+            emojiSearchQuery = ""
+            panel = 0
+            mode = 0
+            shift = 0
+            render()
+        }
+        searchRow.addView(searchBtn, LinearLayout.LayoutParams(0, dp(32), 1f))
+
         val catTitleTv = TextView(this)
-        catTitleTv.textSize = 12f
+        catTitleTv.textSize = 11.5f
         catTitleTv.setTextColor(fg)
-        catTitleTv.alpha = 0.72f
-        catTitleTv.setPadding(dp(12), dp(2), dp(12), dp(4))
+        catTitleTv.alpha = 0.65f
+        catTitleTv.maxLines = 1
+        catTitleTv.ellipsize = TextUtils.TruncateAt.END
+        catTitleTv.setPadding(dp(8), 0, dp(2), 0)
+        searchRow.addView(catTitleTv, LinearLayout.LayoutParams(WRAP, WRAP))
 
         val gridHost = FrameLayout(this)
-        val totalEmojiH = panelHeight(th) - dp(24)
+        val totalEmojiH = panelHeight(th) - dp(38)
 
         val grid = GridView(this)
         grid.numColumns = 8
@@ -1541,8 +2450,8 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         }
 
         box.addView(catBar, LinearLayout.LayoutParams(MATCH, dp(44)))
-        box.addView(catTitleTv, LinearLayout.LayoutParams(MATCH, WRAP))
-        box.addView(gridHost, LinearLayout.LayoutParams(MATCH, maxOf(dp(140), totalEmojiH)))
+        box.addView(searchRow, LinearLayout.LayoutParams(MATCH, dp(38)))
+        box.addView(gridHost, LinearLayout.LayoutParams(MATCH, maxOf(dp(130), totalEmojiH)))
         box.addView(panelBottom(k, th))
 
         selectCategory(emojiCat)
@@ -1569,6 +2478,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         val bg = rounded(popBg, 18)
         bg.setStroke(dp(1), withAlpha(fg, 20))
         row.background = bg
+        row.isClickable = true
 
         for (v in variants) {
             val tv = TextView(this)
@@ -1599,32 +2509,163 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         box.orientation = LinearLayout.VERTICAL
         val col = LinearLayout(this)
         col.orientation = LinearLayout.VERTICAL
-        grabClip()
-        if (clips.isEmpty()) {
+        col.setPadding(dp(4), dp(2), dp(4), dp(6))
+        grabClip(triggerQuickPaste = false)
+        val entries = store.clipEntries()
+        val sv = ScrollView(this)
+
+        if (entries.isEmpty()) {
             val t = label(tr("Буфер пуст. Скопируйте текст, и он появится здесь."), 14f, contrast(th.bg))
             t.setPadding(dp(8), dp(12), dp(8), dp(12))
             col.addView(t, lp())
+        } else {
+            val hint = label(tr("Зажмите элемент, чтобы закрепить или удалить"), 11.5f, contrast(th.bg))
+            hint.alpha = 0.65f
+            hint.setPadding(dp(6), dp(2), dp(6), dp(4))
+            col.addView(hint, lp())
         }
-        for (c in clips) {
-            val tv = TextView(this)
-            tv.text = c
-            tv.maxLines = 2
-            tv.ellipsize = TextUtils.TruncateAt.END
-            tv.textSize = 15f
-            tv.setTextColor(th.text)
-            tv.setPadding(dp(12), dp(10), dp(12), dp(10))
-            tv.background = rounded(withAlpha(th.key, th.keyAlpha), th.radius)
-            tv.setOnClickListener {
-                vibrate(tv)
-                currentInputConnection?.commitText(c, 1)
+
+        val itemBgCol = withAlpha(th.key, th.keyAlpha)
+        val tileH = dp(88)
+        val gap = dp(6)
+
+        fun buildClipTile(entry: ClipEntry): FrameLayout {
+            val card = FrameLayout(this)
+            card.setPadding(dp(10), dp(9), dp(10), dp(9))
+            card.background = if (entry.pinned) {
+                roundedStroke(itemBgCol, th.accent, th.radius, 2)
+            } else {
+                roundedStroke(itemBgCol, withAlpha(th.text, 16), th.radius, 1)
             }
-            col.addView(tv, lp(top = 4))
+
+            val tv = TextView(this)
+            tv.text = entry.text.trim()
+            tv.maxLines = 4
+            tv.ellipsize = TextUtils.TruncateAt.END
+            tv.textSize = 13.5f
+            tv.setTextColor(th.text)
+            tv.gravity = Gravity.TOP or Gravity.START
+            if (entry.pinned) tv.setPadding(0, 0, dp(18), 0)
+            card.addView(tv, FrameLayout.LayoutParams(MATCH, MATCH))
+
+            if (entry.pinned) {
+                val pinIv = TextView(this)
+                pinIv.text = "📌"
+                pinIv.textSize = 12.5f
+                val plp = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END)
+                card.addView(pinIv, plp)
+            }
+
+            card.setOnClickListener {
+                vibrate(card)
+                currentInputConnection?.commitText(entry.text, 1)
+                manualShiftOff = false
+                if (shift == 1) {
+                    shift = 0
+                    refreshShiftInPlace()
+                }
+                updateAutoCaps(renderIfChanged = true)
+                refreshT9()
+            }
+            card.setOnLongClickListener {
+                vibrate(card, true)
+                clipPanelScrollY = sv.scrollY
+                showClipActionPop(card, entry)
+                true
+            }
+            return card
         }
-        val sv = ScrollView(this)
+
+        var idx = 0
+        while (idx < entries.size) {
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+
+            val leftTile = buildClipTile(entries[idx])
+            val lLp = LinearLayout.LayoutParams(0, tileH, 1f)
+            lLp.rightMargin = gap / 2
+            row.addView(leftTile, lLp)
+
+            if (idx + 1 < entries.size) {
+                val rightTile = buildClipTile(entries[idx + 1])
+                val rLp = LinearLayout.LayoutParams(0, tileH, 1f)
+                rLp.leftMargin = gap / 2
+                row.addView(rightTile, rLp)
+            } else {
+                val spacer = View(this)
+                val sLp = LinearLayout.LayoutParams(0, tileH, 1f)
+                sLp.leftMargin = gap / 2
+                row.addView(spacer, sLp)
+            }
+            col.addView(row, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = gap })
+            idx += 2
+        }
         sv.addView(col)
+        if (clipPanelScrollY > 0) sv.restoreScrollInstant(clipPanelScrollY)
         box.addView(sv, LinearLayout.LayoutParams(MATCH, panelHeight(th)))
         box.addView(panelBottom(k, th))
         return box
+    }
+
+    private fun showClipActionPop(anchor: View, entry: ClipEntry) {
+        dismissPop()
+        hideKeyPreview(0L)
+
+        val pad = dp(8)
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.setPadding(pad, pad, pad, pad)
+        val bg = rounded(0xFF2B2F3A.toInt(), 14)
+        bg.setStroke(dp(1), 0x44FFFFFF)
+        row.background = bg
+
+        fun actionBtn(labelTxt: String, bgCol: Int, fgCol: Int, act: () -> Unit): TextView {
+            val b = TextView(this)
+            b.text = labelTxt
+            b.textSize = 14f
+            b.setTypeface(null, Typeface.BOLD)
+            b.setTextColor(fgCol)
+            b.gravity = Gravity.CENTER
+            b.maxLines = 1
+            b.setPadding(dp(14), dp(10), dp(14), dp(10))
+            b.background = rounded(bgCol, 10)
+            b.setOnClickListener {
+                vibrate(b)
+                dismissPop()
+                act()
+            }
+            return b
+        }
+
+        val pinLabel = if (entry.pinned) "📌 " + tr("Открепить") else "📌 " + tr("Закрепить")
+        val pinBtn = actionBtn(pinLabel, activeTheme.accent, contrast(activeTheme.accent)) {
+            store.togglePinClip(entry.text)
+            render()
+        }
+        val delBtn = actionBtn("🗑 " + tr("Удалить"), 0xFFE53935.toInt(), 0xFFFFFFFF.toInt()) {
+            store.deleteClipEntry(entry.text)
+            if (quickPasteText == entry.text) quickPasteText = null
+            render()
+        }
+
+        row.addView(pinBtn, LinearLayout.LayoutParams(WRAP, WRAP).apply { rightMargin = dp(8) })
+        row.addView(delBtn, LinearLayout.LayoutParams(WRAP, WRAP))
+
+        val unspec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        row.measure(unspec, unspec)
+        val sw = resources.displayMetrics.widthPixels
+        val w = row.measuredWidth.coerceAtMost(sw - dp(16))
+        val h = row.measuredHeight
+
+        val loc = IntArray(2)
+        anchor.getLocationOnScreen(loc)
+        val fl0 = IntArray(2)
+        frame.getLocationOnScreen(fl0)
+        val x = (loc[0] + anchor.width / 2 - w / 2).coerceIn(dp(8), maxOf(dp(8), sw - w - dp(8)))
+        val aboveY = loc[1] - h - dp(6)
+        val y = if (aboveY >= fl0[1] + dp(4)) aboveY else (loc[1] + anchor.height + dp(4)).coerceAtMost(fl0[1] + frame.height - h - dp(4))
+        showPopView(row, x, y, w, h, true)
     }
 
     // ---------- Long-press popup ----------
@@ -1632,7 +2673,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         dismissPop()
         hideKeyPreview(0L)
 
-        // Theme-coordinated surface (clean & compact like Gboard)
+        // Theme-coordinated surface (clean & compact)
         val th = activeTheme
         val keyCol = th.key or 0xFF000000.toInt()
         val lum = 0.299 * Color.red(keyCol) + 0.587 * Color.green(keyCol) + 0.114 * Color.blue(keyCol)
@@ -1668,7 +2709,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         val cellW = maxOf(dp(46), maxItemW).coerceAtMost(maxOf(dp(64), maxGridW / 4))
         val maxFitCols = maxOf(2, maxGridW / cellW)
 
-        // Compact Gboard-like grid: never stretches into a single wide strip across the whole keyboard
+        // Compact popup grid: never stretches into a single wide strip across the whole keyboard
         val desiredCols = when {
             items.size <= 4 -> items.size
             items.size <= 6 -> 3
@@ -1776,7 +2817,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             container.addView(sv, LinearLayout.LayoutParams(gridW, bodyH))
         } else {
             // Order columns radiating outward from anchorCol so items[0] sits directly above the finger
-            // and surrounding rows cluster neatly over the finger (matching Gboard).
+            // and surrounding rows cluster neatly over the finger.
             val colOrder = ArrayList<Int>(cols)
             colOrder.add(anchorCol)
             var step = 1
@@ -1880,6 +2921,35 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
     // ---------- Input & Commands ----------
     private fun handleBackspace(repeating: Boolean = false) {
         dismissPop()
+        if (translateMode) {
+            if (translateQuery.isNotEmpty()) {
+                val prevCp = translateQuery.codePointBefore(translateQuery.length)
+                translateQuery = translateQuery.dropLast(Character.charCount(prevCp))
+                translateError = null
+                updateAutoCaps(renderIfChanged = true)
+                if (translateQuery.isBlank()) {
+                    clearLiveTranslation()
+                } else {
+                    renderTopStrip()
+                    scheduleLiveTranslation(delayMs = 520L)
+                }
+            } else {
+                sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+            }
+            return
+        }
+        if (emojiSearchMode) {
+            if (emojiSearchQuery.isNotEmpty()) {
+                val prevCp = emojiSearchQuery.codePointBefore(emojiSearchQuery.length)
+                emojiSearchQuery = emojiSearchQuery.dropLast(Character.charCount(prevCp))
+                renderTopStrip()
+            } else if (!repeating) {
+                emojiSearchMode = false
+                panel = 1
+                render()
+            }
+            return
+        }
         val ic = currentInputConnection ?: return
         val undo = lastAutoCorrect
         if (!repeating && undo != null && t9Cfg.undoAutoCorrectOnBackspace) {
@@ -1909,8 +2979,69 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
     }
 
     private fun handleSpace() {
+        commitPendingMruKeyboard()
+        if (translateMode) {
+            if (translateQuery.isNotEmpty()) {
+                translateQuery += " "
+                if (mode == 1 && activeTheme.autoReturnFromSymbols) {
+                    mode = 0
+                    shift = 0
+                    updateAutoCaps(renderIfChanged = false)
+                    render()
+                } else {
+                    if (shift == 1) {
+                        shift = 0
+                        refreshShiftInPlace()
+                    }
+                    updateAutoCaps(renderIfChanged = true)
+                    renderTopStrip()
+                }
+                scheduleLiveTranslation(delayMs = 340L)
+            } else {
+                currentInputConnection?.commitText(" ", 1)
+            }
+            return
+        }
+        if (emojiSearchMode) {
+            if (emojiSearchQuery.isNotEmpty() && !emojiSearchQuery.endsWith(" ")) {
+                emojiSearchQuery += " "
+                renderTopStrip()
+            }
+            return
+        }
         val ic = currentInputConnection ?: return
         val before = ic.getTextBeforeCursor(128, 0)?.toString() ?: ""
+        val snipMatch = findActiveSnippet(before)
+        if (snipMatch != null) {
+            val (trig, exp) = snipMatch
+            val (_, prevW) = t9.extractPreviousTwoWords(before)
+            ic.deleteSurroundingText(trig.length, 0)
+            val replaced = "$exp "
+            ic.commitText(replaced, 1)
+            lastAutoCorrect = if (t9Cfg.undoAutoCorrectOnBackspace) AutoCorrectUndo(trig, replaced, prevW) else null
+            currentSnippetTrigger = null
+            currentSnippetExpansion = null
+            currentWordTaps.clear()
+            toolbarForcedOnNextWord = false
+            manualShiftOff = false
+            if (mode == 1 && activeTheme.autoReturnFromSymbols) {
+                mode = 0
+                panel = 0
+                shift = 0
+                updateAutoCaps(renderIfChanged = false)
+                render()
+                refreshT9()
+                return
+            }
+            if (shift == 1) {
+                shift = 0
+                refreshShiftInPlace()
+            }
+            updateAutoCaps(renderIfChanged = true)
+            refreshT9()
+            return
+        }
+
         val word = t9.extractTrailingWord(before)
         val (prev2, prev) = t9.extractPreviousTwoWords(before)
         val tapsSnap = activeTapsFor(word)?.toList()
@@ -1944,7 +3075,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
                             weight = 1,
                             explicit = false,
                             prev2Word = prev2,
-                            taps = if (res.layoutFix == null) tapsSnap else null,
+                            taps = tapsSnap,
                             calibrateTouch = t9Cfg.touchCalibration
                         )
                     }
@@ -1972,6 +3103,15 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         currentWordTaps.clear()
         toolbarForcedOnNextWord = false
         manualShiftOff = false
+        if (mode == 1 && activeTheme.autoReturnFromSymbols) {
+            mode = 0
+            panel = 0
+            shift = 0
+            updateAutoCaps(renderIfChanged = false)
+            render()
+            refreshT9()
+            return
+        }
         if (shift == 1) {
             shift = 0
             refreshShiftInPlace()
@@ -1985,7 +3125,35 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             exec(t)
             return
         }
+        commitPendingMruKeyboard()
+        if (translateMode) {
+            if (translateQuery.length < 400) {
+                translateQuery += t
+            }
+            translateError = null
+            if (shift == 1) {
+                shift = 0
+                refreshShiftInPlace()
+            }
+            updateAutoCaps(renderIfChanged = true)
+            renderTopStrip()
+            val fastPunct = t == "." || t == "!" || t == "?" || t == "\n"
+            scheduleLiveTranslation(delayMs = if (fastPunct) 180L else 480L)
+            return
+        }
+        if (emojiSearchMode) {
+            if (emojiSearchQuery.length < 36) {
+                emojiSearchQuery += t
+            }
+            if (shift == 1) {
+                shift = 0
+                refreshShiftInPlace()
+            }
+            renderTopStrip()
+            return
+        }
         val ic = currentInputConnection ?: return
+        quickPasteText = null
         lastAutoCorrect = null
         manualShiftOff = false
         toolbarForcedOnNextWord = false
@@ -2017,17 +3185,6 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
 
         ic.commitText(t, 1)
 
-        if (mode == 1 && activeTheme.autoReturnFromSymbols && shouldAutoReturnFromSymbols(t)) {
-            mode = 0
-            panel = 0
-            shift = 0
-            manualShiftOff = false
-            updateAutoCaps(renderIfChanged = false)
-            render()
-            refreshT9()
-            return
-        }
-
         if (shift == 1) {
             shift = 0
             refreshShiftInPlace()
@@ -2038,16 +3195,20 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         refreshT9()
     }
 
-    private fun shouldAutoReturnFromSymbols(t: String): Boolean {
-        if (t.isEmpty() || Keyboard.isSpecial(t)) return false
-        // Digits stay in ?123 so numbers can be typed continuously; any other symbol returns to letters
-        return !t.all { it.isDigit() }
-    }
-
-    private fun switchToKeyboard(id: String) {
+    private fun switchToKeyboard(id: String, recordMru: Boolean = true) {
         dismissPop()
         hideKeyPreview(0L)
-        store.setActive(id)
+        handler.removeCallbacks(mruCommitTask)
+        if (recordMru) {
+            mruPendingCommitId = null
+            mruCycleSnapshot = emptyList()
+            mruCyclePos = 0
+            store.setActive(id, recordMru = true)
+        } else {
+            store.setActive(id, recordMru = false)
+            mruPendingCommitId = id
+            handler.postDelayed(mruCommitTask, 2500L)
+        }
         mode = 0
         letterPage = 0
         symPage = 0
@@ -2064,25 +3225,57 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
     private fun cycleKeyboard() {
         dismissPop()
         hideKeyPreview(0L)
-        val list = store.switchableKeyboards()
-        if (list.isEmpty()) {
-            (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
+        if (!store.smartGlobeSwitch()) {
+            val list = store.switchableKeyboards()
+            if (list.isEmpty()) {
+                (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
+                return
+            }
+            val curId = kb?.id
+            val idx = list.indexOfFirst { it.id == curId }
+            if (list.size == 1 && idx == 0) {
+                (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
+                return
+            }
+            val next = list[(idx + 1) % list.size]
+            switchToKeyboard(next.id, recordMru = true)
             return
         }
+
+        // Smart MRU switching:
+        // - Single tap toggles between the 2 most recently used keyboards even if 50 are enabled.
+        // - Rapid taps within 2.5s walk further down the MRU history (3rd, 4th, 5th...).
+        // - Typing any key (or settling for 2.5s) promotes the chosen keyboard to MRU[0].
+        val now = SystemClock.uptimeMillis()
+        if (mruCycleSnapshot.size > 1 && mruPendingCommitId != null && now - mruCycleLastTapMs <= 2500L) {
+            mruCyclePos = (mruCyclePos + 1) % mruCycleSnapshot.size
+            mruCycleLastTapMs = now
+            switchToKeyboard(mruCycleSnapshot[mruCyclePos], recordMru = false)
+            return
+        }
+
         val curId = kb?.id
-        val idx = list.indexOfFirst { it.id == curId }
-        if (list.size == 1 && idx == 0) {
+        if (curId != null) store.recordKeyboardUsed(curId)
+        val ordered = store.switchableKeyboardsInMruOrder()
+        if (ordered.isEmpty()) {
             (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
             return
         }
-        val next = list[(idx + 1) % list.size]
-        switchToKeyboard(next.id)
+        val curIdx = ordered.indexOfFirst { it.id == curId }
+        if (ordered.size == 1 && curIdx == 0) {
+            (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
+            return
+        }
+        mruCycleSnapshot = ordered.map { it.id }
+        mruCyclePos = if (curIdx == 0) 1 % mruCycleSnapshot.size else 0
+        mruCycleLastTapMs = now
+        switchToKeyboard(mruCycleSnapshot[mruCyclePos], recordMru = false)
     }
 
     private fun showKeyboardPicker(anchor: View) {
         dismissPop()
         hideKeyPreview(0L)
-        val enabled = store.switchableKeyboards()
+        val enabled = if (store.smartGlobeSwitch()) store.switchableKeyboardsInMruOrder() else store.switchableKeyboards()
         val list = if (enabled.isNotEmpty()) enabled else store.keyboards()
         if (list.isEmpty()) {
             (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
@@ -2229,6 +3422,18 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             "{BS}" -> handleBackspace()
             "{SPACE}" -> handleSpace()
             "{ENTER}" -> {
+                commitPendingMruKeyboard()
+                if (translateMode) {
+                    finishCurrentTranslatedSentence(appendNewline = translateQuery.isBlank())
+                    return
+                }
+                if (emojiSearchMode) {
+                    emojiSearchMode = false
+                    emojiSearchQuery = ""
+                    render()
+                    refreshT9()
+                    return
+                }
                 if (ic == null) return
                 lastAutoCorrect = null
                 if (t9Cfg.learn && currentWord.length >= 2) t9.learnWord(currentWord, currentPrevWord, 1, explicit = false)
@@ -2276,8 +3481,8 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             }
             "{NEXT}" -> movePage(1)
             "{PREV}" -> movePage(-1)
-            "{EMOJI}" -> { panel = 1; render() }
-            "{CLIP}" -> { panel = 2; render() }
+            "{EMOJI}" -> { emojiSearchMode = false; emojiSearchQuery = ""; exitTranslateMode(rerender = false); panel = 1; render() }
+            "{CLIP}" -> { emojiSearchMode = false; emojiSearchQuery = ""; exitTranslateMode(rerender = false); panel = 2; render() }
             "{KB}", "{SWITCH}" -> cycleKeyboard()
         }
     }

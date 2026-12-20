@@ -368,9 +368,18 @@ class GlobalKeyboardSettingsActivity : Activity() {
                 renderAll()
             })
             addView(groupDivider())
-            addView(switchRow(tr("Автовозврат из ?123"), tr("Возврат к буквам после символа (цифры 0–9 остаются)"), th.autoReturnFromSymbols) {
+            addView(switchRow(tr("Автовозврат из ?123"), tr("Возврат к буквам из ?123 после нажатия пробела"), th.autoReturnFromSymbols) {
                 th.autoReturnFromSymbols = !th.autoReturnFromSymbols
                 save()
+                renderAll()
+            })
+            addView(groupDivider())
+            addView(switchRow(
+                tr("Умное переключение «🌐»"),
+                tr("Переключает между недавно использованными клавиатурами; быстрые нажатия листают дальше"),
+                store.smartGlobeSwitch()
+            ) {
+                store.setSmartGlobeSwitch(!store.smartGlobeSwitch())
                 renderAll()
             })
             addView(groupDivider())
@@ -394,6 +403,36 @@ class GlobalKeyboardSettingsActivity : Activity() {
                 lp(top = 8)
             )
             addView(hintWrap, lp())
+            addView(groupDivider())
+
+            val lpWrap = LinearLayout(this@GlobalKeyboardSettingsActivity)
+            lpWrap.orientation = LinearLayout.VERTICAL
+            lpWrap.setPadding(dp(14), dp(11), dp(14), dp(12))
+            val curDelay = th.longPressDelayMs.coerceIn(150, 800)
+            lpWrap.addView(
+                seek(tr("Время зажатия клавиш"), 150, 800, curDelay, " " + tr("мс"), { v ->
+                    th.longPressDelayMs = ((v + 5) / 10) * 10
+                    save()
+                    renderAll()
+                }) { v ->
+                    th.longPressDelayMs = ((v + 5) / 10) * 10
+                }
+            )
+            lpWrap.addView(
+                label(tr("Задержка для вызова дополнительных символов при зажатии клавиши"), 12f, C.MUTED),
+                lp(top = 2)
+            )
+            val delayPresets = intArrayOf(200, 300, 350, 500)
+            val dpIdx = delayPresets.indexOf(curDelay)
+            lpWrap.addView(
+                segmentedControl(delayPresets.map { "$it " + tr("мс") }, dpIdx, C.BLUE) { idx ->
+                    th.longPressDelayMs = delayPresets[idx]
+                    save()
+                    renderAll()
+                },
+                lp(top = 8)
+            )
+            addView(lpWrap, lp())
         }, lp(top = 6))
 
         // 2. New keyboards defaults

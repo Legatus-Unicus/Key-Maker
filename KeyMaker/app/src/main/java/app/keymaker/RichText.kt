@@ -45,7 +45,7 @@ class CustomFontSpan(
     override fun updateMeasureState(p: TextPaint) = applyTypeface(p)
 }
 
-class HeadingSpan(val level: Int) : MetricAffectingSpan() {
+class HeadingSpan(val level: Int, val baseTextSizePx: Float = 0f) : MetricAffectingSpan() {
     fun scaleFactor(): Float = when (level) {
         1 -> 1.58f
         2 -> 1.35f
@@ -54,7 +54,8 @@ class HeadingSpan(val level: Int) : MetricAffectingSpan() {
     }
 
     private fun apply(tp: TextPaint) {
-        tp.textSize = tp.textSize * scaleFactor()
+        val base = if (baseTextSizePx > 0f) baseTextSizePx else tp.textSize
+        tp.textSize = base * scaleFactor()
         val old = tp.typeface
         val style = (old?.style ?: Typeface.NORMAL) or Typeface.BOLD
         val styled = Typeface.create(old ?: Typeface.DEFAULT, style)
@@ -366,7 +367,12 @@ object RichText {
                         if (ae > s && sb[ae - 1] == '\n') ae--
                         if (ae > s) sb.setSpan(span, s, ae, Spanned.SPAN_INCLUSIVE_INCLUSIVE)
                     } else {
-                        val fl = if (span is LineSpacingParagraphSpan) PARA_FLAG else FLAG
+                        val isSingleNlSize = span is AbsoluteSizeSpan && e == s + 1 && sb[s] == '\n'
+                        val fl = when {
+                            span is LineSpacingParagraphSpan -> PARA_FLAG
+                            isSingleNlSize -> Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                            else -> FLAG
+                        }
                         sb.setSpan(span, s, e, fl)
                     }
                 }
@@ -732,6 +738,59 @@ object RichText {
     fun hasSizeSpans(ed: Editable): Boolean =
         ed.getSpans(0, ed.length, AbsoluteSizeSpan::class.java).isNotEmpty()
 
+    /**
+     * Locks all currently unspanned characters in `ed` to explicit `baseSizeSp` and locks any relative
+     * `HeadingSpan` to `baseSizePx`, so changing `EditText.textSize` for a trailing empty line cursor
+     * NEVER alters the rendered size of existing text or headings!
+     */
+    fun lockUnspannedTextAtBaseSize(ed: Editable, baseSizeSp: Int, baseSizePx: Float) {
+        val len = ed.length
+        if (len <= 0) return
+
+        // 1. Lock any HeadingSpan whose baseTextSizePx isn't fixed yet
+        for (hs in ed.getSpans(0, len, HeadingSpan::class.java)) {
+            if (hs.baseTextSizePx <= 0f) {
+                val st = ed.getSpanStart(hs)
+                val en = ed.getSpanEnd(hs)
+                val fl = ed.getSpanFlags(hs)
+                if (st >= 0 && en > st) {
+                    ed.removeSpan(hs)
+                    ed.setSpan(HeadingSpan(hs.level, baseSizePx), st, en, fl)
+                }
+            }
+        }
+
+        // 2. Mark characters already covered by AbsoluteSizeSpan or HeadingSpan
+        val covered = BooleanArray(len)
+        for (sp in ed.getSpans(0, len, AbsoluteSizeSpan::class.java)) {
+            val st = ed.getSpanStart(sp).coerceIn(0, len)
+            val en = ed.getSpanEnd(sp).coerceIn(st, len)
+            for (i in st until en) covered[i] = true
+        }
+        for (hs in ed.getSpans(0, len, HeadingSpan::class.java)) {
+            val st = ed.getSpanStart(hs).coerceIn(0, len)
+            val en = ed.getSpanEnd(hs).coerceIn(st, len)
+            for (i in st until en) covered[i] = true
+        }
+
+        // 3. Stamp baseSizeSp on uncovered gaps (using SPAN_EXCLUSIVE_EXCLUSIVE on lone newlines)
+        var i = 0
+        while (i < len) {
+            if (covered[i]) { i++; continue }
+            val start = i
+            while (i < len && !covered[i]) i++
+            val end = i
+            val fl = if (end == start + 1 && ed[start] == '\n') Spanned.SPAN_EXCLUSIVE_EXCLUSIVE else FLAG
+            ed.setSpan(AbsoluteSizeSpan(baseSizeSp, true), start, end, fl)
+        }
+    }
+
+    fun setEmptyNewlineSize(ed: Editable, nlPos: Int, sizeSp: Int) {
+        if (nlPos !in 0 until ed.length || ed[nlPos] != '\n') return
+        removeIn(ed, AbsoluteSizeSpan::class.java, nlPos, nlPos + 1) { true }
+        ed.setSpan(AbsoluteSizeSpan(sizeSp, true), nlPos, nlPos + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+
     fun clearInlineSpan(ed: Editable, kind: String) {
         val len = ed.length
         if (len <= 0) return
@@ -807,63 +866,174 @@ object RichText {
         return starts
     }
 
-    fun toggleList(ed: Editable, s: Int, e: Int, numbered: Boolean) {
+    private val NUM_PREFIX_RE = Regex("^(\\d+)\\. ")
+
+    /**
+     * Returns active list type on the line at cursor `s`:
+     * 0 = none, 1 = checklist (☐/☑), 2 = bullet (• ), 3 = numbered (1. )
+     */
+    fun listKindAt(ed: Editable, s: Int, e: Int): Int {
         val t = ed.toString()
-        val starts = lineStartsIn(t, s, e)
-        val numRe = Regex("^\\d+\\. ")
-        fun markerLen(st: Int): Int {
-            val end = t.indexOf('\n', st).let { if (it < 0) t.length else it }
-            val line = t.substring(st, end)
-            return if (numbered) (numRe.find(line)?.value?.length ?: 0) else (if (line.startsWith("• ")) 2 else 0)
-        }
-        val all = starts.all { markerLen(it) > 0 }
-        for (i in starts.indices.reversed()) {
-            val st = starts[i]
-            if (all) {
-                ed.delete(st, st + markerLen(st))
-            } else {
-                // Replace other list marker if present
-                val end = t.indexOf('\n', st).let { if (it < 0) t.length else it }
-                val line = t.substring(st, end)
-                val otherLen = when {
-                    line.startsWith(TASK_UNCHECKED) || line.startsWith(TASK_CHECKED) -> 2
-                    !numbered -> numRe.find(line)?.value?.length ?: 0
-                    line.startsWith("• ") -> 2
-                    else -> 0
-                }
-                if (otherLen > 0) ed.delete(st, st + otherLen)
-                if (markerLen(st) == 0) {
-                    ed.insert(st, if (numbered) (i + 1).toString() + ". " else "• ")
-                }
-            }
+        val (pStart, pEnd) = paragraphRange(t, s, e, false)
+        val firstNl = t.indexOf('\n', pStart)
+        val lineEnd = if (firstNl < 0 || firstNl > pEnd) pEnd else firstNl
+        val line = t.substring(pStart, lineEnd)
+        var lead = 0
+        while (lead < line.length && (line[lead] == ' ' || line[lead] == '\t')) lead++
+        val rest = line.substring(lead)
+        return when {
+            rest.startsWith(TASK_UNCHECKED) || rest.startsWith(TASK_CHECKED) -> 1
+            rest.startsWith("• ") -> 2
+            NUM_PREFIX_RE.containsMatchIn(rest) -> 3
+            else -> 0
         }
     }
 
-    fun toggleChecklist(ed: Editable, s: Int, e: Int) {
+    /**
+     * Renumbers consecutive numbered list lines with the same indentation immediately following `afterPos`.
+     */
+    fun renumberFollowingLines(ed: Editable, afterPos: Int, indentPrefix: String, prevNum: Int) {
+        var cur = afterPos.coerceIn(0, ed.length)
+        var expected = prevNum + 1
+        while (cur <= ed.length) {
+            val nl = ed.indexOf('\n', cur)
+            if (nl < 0 || nl + 1 >= ed.length) break
+            val lineStart = nl + 1
+            val nextNl = ed.indexOf('\n', lineStart)
+            val lineEnd = if (nextNl < 0) ed.length else nextNl
+            val line = ed.subSequence(lineStart, lineEnd).toString()
+            if (!line.startsWith(indentPrefix)) break
+            val rest = line.substring(indentPrefix.length)
+            val m = NUM_PREFIX_RE.find(rest) ?: break
+            val oldDigits = m.groupValues[1]
+            val newDigits = expected.toString()
+            if (oldDigits != newDigits) {
+                val dStart = lineStart + indentPrefix.length
+                ed.replace(dStart, dStart + oldDigits.length, newDigits)
+                cur = dStart + newDigits.length
+            } else {
+                cur = lineEnd
+            }
+            expected++
+        }
+    }
+
+    /**
+     * Toggles bullet (`• `) or numbered (`1. `, `2. `...) list on all lines in `[s, e]`.
+     * Preserves indentation, continues numbering from the preceding numbered line if present,
+     * and returns Pair(firstInsertedStart, firstInsertedEnd) when a marker was newly added on a single line.
+     */
+    fun toggleList(ed: Editable, s: Int, e: Int, numbered: Boolean): Pair<Int, Int>? {
         val t = ed.toString()
         val starts = lineStartsIn(t, s, e)
-        val numRe = Regex("^\\d+\\. ")
-        fun isTask(st: Int): Boolean {
+
+        fun leadLen(st: Int): Int {
             val end = t.indexOf('\n', st).let { if (it < 0) t.length else it }
-            val line = t.substring(st, end)
-            return line.startsWith(TASK_UNCHECKED) || line.startsWith(TASK_CHECKED)
+            var l = 0
+            while (st + l < end && (t[st + l] == ' ' || t[st + l] == '\t')) l++
+            return l
         }
-        val allTasks = starts.all { isTask(it) }
-        for (i in starts.indices.reversed()) {
-            val st = starts[i]
-            if (allTasks) {
-                ed.delete(st, (st + 2).coerceAtMost(ed.length))
-            } else if (!isTask(st)) {
-                val end = t.indexOf('\n', st).let { if (it < 0) t.length else it }
-                val line = t.substring(st, end)
-                val otherLen = when {
-                    line.startsWith("• ") -> 2
-                    else -> numRe.find(line)?.value?.length ?: 0
+
+        fun markerLen(st: Int): Int {
+            val end = t.indexOf('\n', st).let { if (it < 0) t.length else it }
+            val rest = t.substring(st + leadLen(st), end)
+            return if (numbered) (NUM_PREFIX_RE.find(rest)?.value?.length ?: 0) else (if (rest.startsWith("• ")) 2 else 0)
+        }
+
+        val all = starts.all { markerLen(it) > 0 }
+        // If starting a numbered list right below an existing numbered line with same indent, continue its numbering!
+        var baseNum = 1
+        if (numbered && !all && starts.isNotEmpty() && starts[0] > 0) {
+            val firstLead = t.substring(starts[0], starts[0] + leadLen(starts[0]))
+            val prevNl = t.lastIndexOf('\n', starts[0] - 2)
+            val prevLine = t.substring(prevNl + 1, starts[0] - 1)
+            if (prevLine.startsWith(firstLead)) {
+                val pm = NUM_PREFIX_RE.find(prevLine.substring(firstLead.length))
+                if (pm != null) {
+                    baseNum = (pm.groupValues[1].toIntOrNull() ?: 0) + 1
                 }
-                if (otherLen > 0) ed.delete(st, st + otherLen)
-                ed.insert(st, TASK_UNCHECKED)
             }
         }
+
+        var firstInserted: Pair<Int, Int>? = null
+        for (i in starts.indices.reversed()) {
+            val st = starts[i]
+            val ll = leadLen(st)
+            val mPos = st + ll
+            if (all) {
+                ed.delete(mPos, (mPos + markerLen(st)).coerceAtMost(ed.length))
+            } else {
+                val end = t.indexOf('\n', st).let { if (it < 0) t.length else it }
+                val rest = t.substring(mPos, end)
+                val curOwnLen = markerLen(st)
+                if (curOwnLen > 0) {
+                    if (numbered) {
+                        val want = (baseNum + i).toString() + ". "
+                        val curTxt = rest.substring(0, curOwnLen)
+                        if (curTxt != want) ed.replace(mPos, mPos + curOwnLen, want)
+                    }
+                    continue
+                }
+                val otherLen = when {
+                    rest.startsWith(TASK_UNCHECKED) || rest.startsWith(TASK_CHECKED) -> 2
+                    !numbered -> NUM_PREFIX_RE.find(rest)?.value?.length ?: 0
+                    rest.startsWith("• ") -> 2
+                    else -> 0
+                }
+                if (otherLen > 0) ed.delete(mPos, (mPos + otherLen).coerceAtMost(ed.length))
+                val ins = if (numbered) (baseNum + i).toString() + ". " else "• "
+                ed.insert(mPos, ins)
+                if (i == 0) firstInserted = mPos to (mPos + ins.length)
+            }
+        }
+
+        if (numbered && !all && starts.isNotEmpty()) {
+            val lastSt = starts.last()
+            val lastLead = t.substring(lastSt, lastSt + leadLen(lastSt))
+            val curText = ed.toString()
+            val lastLineEnd = curText.indexOf('\n', lastSt.coerceAtMost(curText.length)).let { if (it < 0) curText.length else it }
+            renumberFollowingLines(ed, lastLineEnd, lastLead, baseNum + starts.size - 1)
+        }
+        return firstInserted
+    }
+
+    fun toggleChecklist(ed: Editable, s: Int, e: Int): Pair<Int, Int>? {
+        val t = ed.toString()
+        val starts = lineStartsIn(t, s, e)
+
+        fun leadLen(st: Int): Int {
+            val end = t.indexOf('\n', st).let { if (it < 0) t.length else it }
+            var l = 0
+            while (st + l < end && (t[st + l] == ' ' || t[st + l] == '\t')) l++
+            return l
+        }
+
+        fun isTask(st: Int): Boolean {
+            val end = t.indexOf('\n', st).let { if (it < 0) t.length else it }
+            val rest = t.substring(st + leadLen(st), end)
+            return rest.startsWith(TASK_UNCHECKED) || rest.startsWith(TASK_CHECKED)
+        }
+
+        val allTasks = starts.all { isTask(it) }
+        var firstInserted: Pair<Int, Int>? = null
+        for (i in starts.indices.reversed()) {
+            val st = starts[i]
+            val mPos = st + leadLen(st)
+            if (allTasks) {
+                ed.delete(mPos, (mPos + 2).coerceAtMost(ed.length))
+            } else if (!isTask(st)) {
+                val end = t.indexOf('\n', st).let { if (it < 0) t.length else it }
+                val rest = t.substring(mPos, end)
+                val otherLen = when {
+                    rest.startsWith("• ") -> 2
+                    else -> NUM_PREFIX_RE.find(rest)?.value?.length ?: 0
+                }
+                if (otherLen > 0) ed.delete(mPos, (mPos + otherLen).coerceAtMost(ed.length))
+                ed.insert(mPos, TASK_UNCHECKED)
+                if (i == 0) firstInserted = mPos to (mPos + TASK_UNCHECKED.length)
+            }
+        }
+        return firstInserted
     }
 
     fun toggleTaskAtLineStart(ed: Editable, lineStart: Int): Boolean {
