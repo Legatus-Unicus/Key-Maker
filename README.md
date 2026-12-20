@@ -4,7 +4,7 @@
 
 # Key Maker
 
-**Создайте собственную клавиатуру для Android: свои символы, свои шрифты, свой стиль.**
+**Create your own Android keyboard: your symbols, your fonts, your style.**
 
 ![Android](https://img.shields.io/badge/Android-7.0%2B-3DDC84?logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-1.9-7F52FF?logo=kotlin&logoColor=white)
