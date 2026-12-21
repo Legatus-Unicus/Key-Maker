@@ -176,9 +176,45 @@ class KeyboardEditorActivity : Activity() {
                     save()
                     startActivity(Intent(this, GlobalKeyboardSettingsActivity::class.java))
                 }
-            ),
+            ) + if (kb.isIthkuilSpecial()) {
+                listOf(
+                    SheetItem("↺", C.RED, tr("Сбросить до изначальных настроек"), tr("Вернуть исходную раскладку и параметры Iţkuil"), destructive = true) {
+                        confirmResetIthkuilToDefaults()
+                    }
+                )
+            } else emptyList(),
             cancelText = tr("Закрыть")
         )
+    }
+
+    private fun confirmResetIthkuilToDefaults() {
+        confirm(tr("Сбросить клавиатуру Ифкуиль до изначальных настроек? Все ваши правки раскладки и стиля будут сброшены.")) {
+            val fresh = store.resetIthkuilKeyboardToDefaults()
+            kb.name = fresh.name
+            kb.font = fresh.font
+            kb.letterPages = fresh.letterPages
+            kb.symbols = fresh.symbols
+            kb.theme = fresh.theme
+            kb.customTheme = fresh.customTheme
+            kb.customControls = fresh.customControls
+            kb.inSwitcher = fresh.inSwitcher
+            kb.autoCapStartOverride = fresh.autoCapStartOverride
+            kb.autoCapSentenceOverride = fresh.autoCapSentenceOverride
+            kb.autoReturnSymOverride = fresh.autoReturnSymOverride
+            kb.t9EnabledOverride = fresh.t9EnabledOverride
+            kb.t9AutoCorrectOverride = fresh.t9AutoCorrectOverride
+            kb.t9DictMode = fresh.t9DictMode
+            kb.t9DictIds = fresh.t9DictIds
+            kb.holdHintModeOverride = fresh.holdHintModeOverride
+            kb.t9UndoAutoCorrectOverride = fresh.t9UndoAutoCorrectOverride
+            kb.longPressDelayOverride = fresh.longPressDelayOverride
+            editSymbols = false
+            letterIdx = 0
+            symIdx = 0
+            nameInput.setText(kb.name)
+            renderAll()
+            Toast.makeText(this, tr("Клавиатура Ифкуиль сброшена до изначальных настроек"), Toast.LENGTH_SHORT).show()
+        }
     }
 
     override fun onResume() {
@@ -596,7 +632,9 @@ class KeyboardEditorActivity : Activity() {
         previewBox.background = keyboardBackground(kb, store.bgBitmap(pth.bgImage), pth)
         previewBox.setPadding(dp(3), dp(3), dp(3), dp(3))
         val tf = store.typeface(kb.font)
-        previewBox.addView(buildPage(p, kb, tf, if (upperPreview) 1 else 0, true, pth) { key, v ->
+        val ithTf = if (kb.isIthkuilSpecial()) store.ithkuilTypeface() else null
+        val keyTfRes = ithkuilKeyTypefaceResolver(kb, editSymbols, symIdx, p, tf, ithTf)
+        previewBox.addView(buildPage(p, kb, tf, if (upperPreview) 1 else 0, true, pth, keyTfRes) { key, v ->
             v.setOnClickListener { if (tab == 0) editKey(key, p) }
         })
     }
@@ -1193,6 +1231,16 @@ class KeyboardEditorActivity : Activity() {
                     save()
                     renderAll()
                     Toast.makeText(this@KeyboardEditorActivity, tr("Функциональные кнопки синхронизированы с общими"), Toast.LENGTH_SHORT).show()
+                })
+                addView(groupDivider())
+            }
+            if (kb.isIthkuilSpecial()) {
+                addView(navRow(
+                    "✦", C.CYAN,
+                    tr("Сбросить до изначальных настроек"),
+                    tr("Вернуть исходную раскладку, ?123 и параметры Iţkuil")
+                ) {
+                    confirmResetIthkuilToDefaults()
                 })
                 addView(groupDivider())
             }

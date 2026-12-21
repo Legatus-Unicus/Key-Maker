@@ -136,8 +136,32 @@ class KeyViewHolder(
     val visual: FrameLayout,
     val mainTv: TextView,
     val hintTv: TextView? = null,
-    val shiftView: ShiftArrowView? = null
+    val shiftView: ShiftArrowView? = null,
+    val effectiveTf: Typeface? = null,
+    val isScriptLigatureFont: Boolean = false
 )
+
+/**
+ * Returns a per-key Typeface resolver for the special Ithkuil keyboard:
+ * - Main letter keyboard remains Latin (normal `baseTf`).
+ * - In `?123` page 0, applies `ithkuilTf` ONLY to the top digit row (row 0)
+ *   and the bottom symbol row above navigation (punctuation glyphs `·`, `·01`..`·20`).
+ */
+fun ithkuilKeyTypefaceResolver(
+    kb: Keyboard,
+    isSymbolMode: Boolean,
+    pageIdx: Int,
+    page: Page,
+    baseTf: Typeface?,
+    ithkuilTf: Typeface?
+): ((Int, Key) -> Pair<Typeface?, Boolean>)? {
+    if (!kb.isIthkuilSpecial() || !isSymbolMode || pageIdx != 0 || ithkuilTf == null) return null
+    val lastNonNavIdx = page.rows.indexOfLast { !isNavKeyRow(it) && it.isNotEmpty() }
+    return { rowIdx, key ->
+        val useIthkuil = !Keyboard.isSpecial(key.lower) && (rowIdx == 0 || (lastNonNavIdx > 0 && rowIdx == lastNonNavIdx))
+        if (useIthkuil) (ithkuilTf to true) else (baseTf to false)
+    }
+}
 
 fun isNavKeyRow(row: List<Key>): Boolean =
     row.any { it.lower == "{SPACE}" || it.lower == "{ENTER}" }
@@ -167,6 +191,7 @@ fun updateKeyHolderForShift(holder: KeyViewHolder, kb: Keyboard, shift: Int, th:
         val base = when {
             t == "{SPACE}" -> 13f
             special -> 18f
+            holder.isScriptLigatureFont -> 22f
             t.codePointCount(0, t.length) > 2 -> 15f
             else -> 22f
         }
@@ -180,7 +205,15 @@ fun updateKeyHolderForShift(holder: KeyViewHolder, kb: Keyboard, shift: Int, th:
     }
 }
 
-fun Context.makeKeyHolder(k: Key, kb: Keyboard, tf: Typeface?, shift: Int, forEditor: Boolean, th: Theme = kb.theme): KeyViewHolder {
+fun Context.makeKeyHolder(
+    k: Key,
+    kb: Keyboard,
+    tf: Typeface?,
+    shift: Int,
+    forEditor: Boolean,
+    th: Theme = kb.theme,
+    isScriptLigatureFont: Boolean = false
+): KeyViewHolder {
     val t = if (shift != 0) k.effUpper() else k.lower
     val special = Keyboard.isSpecial(t)
     val cap = keyDisplayCaption(t, kb, shift)
@@ -215,6 +248,7 @@ fun Context.makeKeyHolder(k: Key, kb: Keyboard, tf: Typeface?, shift: Int, forEd
     val base = when {
         t == "{SPACE}" -> 13f
         special -> 18f
+        isScriptLigatureFont -> 22f
         t.codePointCount(0, t.length) > 2 -> 15f
         else -> 22f
     }
@@ -267,7 +301,7 @@ fun Context.makeKeyHolder(k: Key, kb: Keyboard, tf: Typeface?, shift: Int, forEd
 
     if (t.isEmpty() && !forEditor) visual.visibility = View.INVISIBLE
     cell.addView(visual, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-    return KeyViewHolder(k, cell, visual, main, createdHintTv, shiftArrow)
+    return KeyViewHolder(k, cell, visual, main, createdHintTv, shiftArrow, if (special) null else tf, isScriptLigatureFont)
 }
 
 fun Context.makeKey(k: Key, kb: Keyboard, tf: Typeface?, shift: Int, forEditor: Boolean, th: Theme = kb.theme): View =
@@ -279,7 +313,8 @@ fun Context.buildPageHolders(
     tf: Typeface?,
     shift: Int,
     forEditor: Boolean,
-    th: Theme = kb.theme
+    th: Theme = kb.theme,
+    keyTfResolver: ((Int, Key) -> Pair<Typeface?, Boolean>)? = null
 ): Pair<LinearLayout, List<KeyViewHolder>> {
     val col = LinearLayout(this)
     col.orientation = LinearLayout.VERTICAL
@@ -293,12 +328,15 @@ fun Context.buildPageHolders(
         charRows.maxOfOrNull { r -> r.sumOf { it.weight.toDouble() }.toFloat() } ?: 10f
     )
 
-    for (row in p.rows) {
+    p.rows.forEachIndexed { rowIdx, row ->
         val r = LinearLayout(this)
         r.orientation = LinearLayout.HORIZONTAL
 
         fun addKeyView(k: Key) {
-            val holder = makeKeyHolder(k, kb, tf, shift, forEditor, th)
+            val resolved = keyTfResolver?.invoke(rowIdx, k)
+            val keyTf = resolved?.first ?: tf
+            val isLig = resolved?.second ?: false
+            val holder = makeKeyHolder(k, kb, keyTf, shift, forEditor, th, isLig)
             holders.add(holder)
             r.addView(holder.cell, LinearLayout.LayoutParams(0, rowH, k.weight))
         }
@@ -370,9 +408,10 @@ fun Context.buildPage(
     shift: Int,
     forEditor: Boolean,
     th: Theme = kb.theme,
+    keyTfResolver: ((Int, Key) -> Pair<Typeface?, Boolean>)? = null,
     attach: (Key, View) -> Unit
 ): LinearLayout {
-    val (col, holders) = buildPageHolders(p, kb, tf, shift, forEditor, th)
+    val (col, holders) = buildPageHolders(p, kb, tf, shift, forEditor, th, keyTfResolver)
     for (h in holders) attach(h.key, h.cell)
     return col
 }

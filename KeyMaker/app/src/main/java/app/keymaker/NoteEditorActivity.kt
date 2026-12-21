@@ -2983,6 +2983,21 @@ class NoteEditorActivity : Activity() {
 
         ed.allowBringIntoView = { workspace.canAutoScrollToCursor() }
         ed.onShortTap = { workspace.allowAutoScrollFor(600L) }
+        if (!editorId.startsWith("tbl:")) {
+            ed.onCommitImageUri = { uri ->
+                imgExecutor.execute {
+                    val fn = store.importNoteImage(uri)
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (fn != null) {
+                            insertBlockAtCursor(ImageBlock(fileName = fn))
+                        } else {
+                            Toast.makeText(this, tr("Не удалось загрузить фото"), Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+        }
         ed.onCheckboxToggle = { lineStart ->
             recordBeforeDiscreteChange()
             suppressHistory = true

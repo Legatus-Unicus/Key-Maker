@@ -421,16 +421,23 @@ class MainActivity : Activity() {
 
         for (k in allKbs) {
             val active = k.id == activeId
+            val isSpecialIth = k.isIthkuilSpecial()
             val effTheme = store.effectiveTheme(k)
             val c = LinearLayout(this@MainActivity)
             c.orientation = LinearLayout.VERTICAL
             c.setPadding(dp(12), dp(12), dp(12), dp(12))
-            c.background = roundedStroke(
-                if (active) C.KB_ACTIVE_BG else C.KB_BG,
-                if (active) C.KB_ACTIVE_BORDER else C.KB_BORDER,
-                18,
-                if (active) 2 else 1
-            )
+            val cardBg = when {
+                isSpecialIth && active -> blendColor(C.KB_ACTIVE_BG, C.CYAN, if (C.dark) 0.16f else 0.10f)
+                isSpecialIth -> blendColor(C.KB_BG, C.CYAN, if (C.dark) 0.14f else 0.08f)
+                active -> C.KB_ACTIVE_BG
+                else -> C.KB_BG
+            }
+            val cardBorder = when {
+                isSpecialIth -> C.CYAN
+                active -> C.KB_ACTIVE_BORDER
+                else -> C.KB_BORDER
+            }
+            c.background = roundedStroke(cardBg, cardBorder, 18, if (active || isSpecialIth) 2 else 1)
             c.elevation = dp(2).toFloat()
             c.tag = k.id
 
@@ -465,7 +472,18 @@ class MainActivity : Activity() {
             val nameTv = label(k.name, 16f, C.TEXT, true)
             nameTv.maxLines = 1
             nameTv.ellipsize = TextUtils.TruncateAt.END
-            nameRow.addView(nameTv, LinearLayout.LayoutParams(0, WRAP, 1f))
+            nameRow.addView(nameTv, LinearLayout.LayoutParams(WRAP, WRAP))
+            if (isSpecialIth) {
+                val spChip = TextView(this@MainActivity)
+                spChip.text = "✦ " + tr("Спец.")
+                spChip.textSize = 10.5f
+                spChip.setTypeface(null, Typeface.BOLD)
+                spChip.setTextColor(C.CYAN)
+                spChip.setPadding(dp(7), dp(2), dp(7), dp(2))
+                spChip.background = roundedStroke(blendColor(C.SURFACE, C.CYAN, if (C.dark) 0.24f else 0.14f), withAlpha(C.CYAN, 60), 8, 1)
+                nameRow.addView(spChip, LinearLayout.LayoutParams(WRAP, WRAP).apply { leftMargin = dp(6) })
+            }
+            nameRow.addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
             titleCol.addView(nameRow, lp())
 
             val metaParts = mutableListOf<String>()
@@ -608,10 +626,18 @@ class MainActivity : Activity() {
                     store.setInSwitcher(k.id, !k.inSwitcher)
                     show(0)
                 },
-                SheetItem("✕", C.RED, tr("Удалить клавиатуру"), tr("Без возможности восстановления"), destructive = true) {
-                    confirm(tr("Удалить клавиатуру «{0}»?", k.name)) {
-                        store.deleteKeyboard(k.id)
+                if (k.isIthkuilSpecial()) {
+                    SheetItem("⏻", C.AMBER, tr("Отключить клавиатуру Ифкуиль"), tr("Скрыть из списка и выключить в «Специальных возможностях»"), destructive = true) {
+                        store.setIthkuilKeyboardEnabled(false)
+                        toast(tr("Клавиатура Ифкуиль отключена"))
                         show(0)
+                    }
+                } else {
+                    SheetItem("✕", C.RED, tr("Удалить клавиатуру"), tr("Без возможности восстановления"), destructive = true) {
+                        confirm(tr("Удалить клавиатуру «{0}»?", k.name)) {
+                            store.deleteKeyboard(k.id)
+                            show(0)
+                        }
                     }
                 }
             )
@@ -682,13 +708,17 @@ class MainActivity : Activity() {
         }
 
         private fun normalCardBg(cardView: LinearLayout): GradientDrawable {
-            val isAct = (cardView.tag as? String) == activeId
-            return roundedStroke(
-                if (isAct) C.KB_ACTIVE_BG else C.KB_BG,
-                if (isAct) C.KB_ACTIVE_BORDER else C.KB_BORDER,
-                18,
-                if (isAct) 2 else 1
-            )
+            val idStr = cardView.tag as? String
+            val isAct = idStr == activeId
+            val isSpec = idStr == Keyboard.ITHKUIL_SPECIAL_ID
+            val bg = when {
+                isSpec && isAct -> blendColor(C.KB_ACTIVE_BG, C.CYAN, if (C.dark) 0.16f else 0.10f)
+                isSpec -> blendColor(C.KB_BG, C.CYAN, if (C.dark) 0.14f else 0.08f)
+                isAct -> C.KB_ACTIVE_BG
+                else -> C.KB_BG
+            }
+            val border = if (isSpec) C.CYAN else if (isAct) C.KB_ACTIVE_BORDER else C.KB_BORDER
+            return roundedStroke(bg, border, 18, if (isAct || isSpec) 2 else 1)
         }
 
         private fun computeSlotTops(forTarget: Int): LinkedHashMap<LinearLayout, Float> {
@@ -2008,6 +2038,20 @@ class MainActivity : Activity() {
             })
         }, lp(top = 6))
 
+        // 2b. Special Features (Специальные возможности)
+        addView(sectionHeader(tr("Специальные возможности")), lp(top = 16))
+        val ithEnabled = store.isIthkuilKeyboardEnabled()
+        addView(settingsGroup {
+            addView(navRow(
+                "✦", C.CYAN,
+                tr("Специальные возможности"),
+                if (ithEnabled) tr("Клавиатура Ифкуиль (Iţkuil): включена") else tr("Особые языковые клавиатуры и модули (Iţkuil)"),
+                if (ithEnabled) tr("Вкл") else null
+            ) {
+                openSpecialFeaturesDialog()
+            })
+        }, lp(top = 6))
+
         // 3. Notes
         addView(sectionHeader(tr("Заметки")), lp(top = 16))
         val noteSub = tr("Шрифт: {0} · размер {1} пт", noteStyle.font ?: tr("системный"), noteStyle.size.toInt())
@@ -2120,6 +2164,55 @@ class MainActivity : Activity() {
                 },
                 SheetAction(tr("Отмена"), outline = true)
             ),
+            scrollableBody = true
+        )
+    }
+
+    private fun openSpecialFeaturesDialog() {
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        var dlgRef: Dialog? = null
+
+        fun renderContent() {
+            col.preserveParentScroll {
+                col.removeAllViews()
+                col.addView(
+                    label(
+                        tr("Узкоспециализированные модули и клавиатуры для особых систем письма."),
+                        12.5f,
+                        C.MUTED
+                    ),
+                    lp()
+                )
+                val enabled = store.isIthkuilKeyboardEnabled()
+                col.addView(settingsGroup {
+                    addView(switchRow(
+                        tr("Клавиатура Ифкуиль (Iţkuil)"),
+                        tr("Латинский ввод на основной раскладке + символы Ифкуиля в ?123 и верхней панели"),
+                        enabled
+                    ) {
+                        val next = !enabled
+                        store.setIthkuilKeyboardEnabled(next)
+                        toast(if (next) tr("Клавиатура Ифкуиль добавлена в список") else tr("Клавиатура Ифкуиль отключена"))
+                        renderContent()
+                        show(tab)
+                    })
+                    if (enabled) {
+                        addView(groupDivider())
+                        addView(navRow("✎", C.BLUE, tr("Настроить клавиатуру Ифкуиль"), tr("Редактировать клавиши, вид и поведение")) {
+                            dlgRef?.dismiss()
+                            openEditor(Keyboard.ITHKUIL_SPECIAL_ID)
+                        })
+                    }
+                }, lp(top = 10))
+            }
+        }
+        renderContent()
+
+        dlgRef = showBottomSheet(
+            title = tr("Специальные возможности"),
+            bodyView = col,
+            actions = listOf(SheetAction(tr("Готово"), C.BLUE)),
             scrollableBody = true
         )
     }

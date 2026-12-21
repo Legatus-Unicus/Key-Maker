@@ -352,6 +352,8 @@ class Keyboard(
 
     fun effectiveTheme(global: Theme): Theme = if (customTheme) theme else global
 
+    fun isIthkuilSpecial(): Boolean = id == ITHKUIL_SPECIAL_ID
+
     fun abcLabel(): String {
         var hasIpa = false
         for (p in letterPages) for (row in p.rows) for (k in row) {
@@ -376,6 +378,8 @@ class Keyboard(
     }
 
     companion object {
+        const val ITHKUIL_SPECIAL_ID = "km_special_ithkuil"
+
         val SPECIALS = listOf(
             "{BS}", "{ENTER}", "{SPACE}", "{SHIFT}", "{SYM}", "{ABC}",
             "{NEXT}", "{PREV}", "{KB}", "{SWITCH}", "{EMOJI}", "{CLIP}"
@@ -436,6 +440,20 @@ class Keyboard(
                 controls?.rightEdgeKeys?.size ?: 1
             )
         }
+
+        fun ithkuilSpecial(defaultTheme: Theme = Theme()): Keyboard = Keyboard(
+            id = ITHKUIL_SPECIAL_ID,
+            name = "Iţkuil",
+            font = null,
+            letterPages = Defaults.ithkuilLetterPages(),
+            symbols = Defaults.ithkuilSymbolPages(),
+            theme = defaultTheme.copy(),
+            inSwitcher = true,
+            customTheme = false,
+            customControls = true,
+            syncedLeftEdge = 1,
+            syncedRightEdge = 1
+        )
 
         fun qwerty(
             name: String = "QWERTY",
@@ -645,6 +663,76 @@ object Defaults {
 
     fun blankSymbolsPage(): Page =
         Page(mutableListOf(blankRow(10), blankRow(10), blankRow(10), navRow()))
+
+    fun ithkuilLetterPages(): MutableList<Page> {
+        val r1 = mutableListOf(
+            Key("w"),
+            Key("e", "", mutableListOf("ë", "é", "ê")),
+            Key("r", "", mutableListOf("ř")),
+            Key("t", "", mutableListOf("ţ")),
+            Key("y"),
+            Key("u", "", mutableListOf("ü", "ú", "û")),
+            Key("i", "", mutableListOf("í")),
+            Key("o", "", mutableListOf("ö", "ó", "ô")),
+            Key("p")
+        )
+        val r2 = mutableListOf(
+            Key("a", "", mutableListOf("ä", "á", "â")),
+            Key("s", "", mutableListOf("š")),
+            Key("d", "", mutableListOf("ḑ")),
+            Key("f"),
+            Key("g"),
+            Key("h", "", mutableListOf("hw", "hl", "hr", "hm", "hn", "hň")),
+            Key("j"),
+            Key("k"),
+            Key("l", "", mutableListOf("ļ"))
+        )
+        val r3 = mutableListOf(
+            k("{SHIFT}"),
+            Key("z", "", mutableListOf("ž")),
+            Key("x"),
+            Key("c", "", mutableListOf("č")),
+            Key("v"),
+            Key("b"),
+            Key("n", "", mutableListOf("ň")),
+            Key("m"),
+            k("{BS}")
+        )
+        val r4 = mutableListOf(
+            k("{SYM}", 1.5f),
+            k("{SWITCH}"),
+            k("{SPACE}", 4f),
+            k("'"),
+            k("{ENTER}", 1.5f)
+        )
+        return mutableListOf(Page(mutableListOf(r1, r2, r3, r4)))
+    }
+
+    fun ithkuilSymbolPages(): MutableList<Page> {
+        val r1 = keys("1234567890").toMutableList()
+        val r2 = keys("@#\u20BD_&-+()/").toMutableList()
+        val r3 = mutableListOf(
+            k("{NEXT}", 1.0f),
+            k("\u00B7"),
+            k("\u00B701"),
+            k("\u00B702"),
+            k("\u00B703"),
+            k("\u00B704"),
+            k("\u00B705"),
+            k("\u00B710"),
+            k("\u00B720"),
+            k("{BS}", 1.0f)
+        )
+        val r4 = mutableListOf(k("{ABC}", 1.5f), k(","), k("{SWITCH}"), k("{SPACE}", 4f), k("."), k("{ENTER}", 1.5f))
+        val p1 = Page(mutableListOf(r1, r2, r3, r4))
+
+        val s1 = keys("~`|\u2022\u221A\u03C0\u00F7\u00D7\u00B6\u2206").toMutableList()
+        val s2 = keys("\u00A3\u00A2\u20AC\$^\u00B0={}\\").toMutableList()
+        val s3 = (listOf(k("{PREV}", 1.0f)) + keys("%\u00A9\u00AE\u2122\u2713[]") + listOf(k("{BS}", 1.0f))).toMutableList()
+        val s4 = mutableListOf(k("{ABC}", 1.5f), k(","), k("{NEXT}"), k("{SPACE}", 4f), k("."), k("{ENTER}", 1.5f))
+        val p2 = Page(mutableListOf(s1, s2, s3, s4))
+        return mutableListOf(p1, p2)
+    }
 
     fun symbolPages(): MutableList<Page> {
         val r1 = keys("1234567890").toMutableList()

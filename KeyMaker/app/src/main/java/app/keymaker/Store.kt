@@ -139,6 +139,7 @@ class Store(private val ctx: Context) {
 
         private val cacheLock = Any()
         private val cache = HashMap<String, Typeface>()
+        private var ithkuilTfCache: Typeface? = null
         private val jsonArrCache = HashMap<String, String>()
         private val dictScriptCache = HashMap<String, Int>()
         private var snippetsCache: LinkedHashMap<String, String>? = null
@@ -217,6 +218,76 @@ class Store(private val ctx: Context) {
         fontsDir.listFiles()?.filter { it.isFile }?.map { it.name }?.sorted() ?: emptyList()
 
     fun fontFile(name: String) = File(fontsDir, name)
+
+    fun ithkuilTypeface(): Typeface? {
+        synchronized(cacheLock) {
+            ithkuilTfCache?.let { return it }
+        }
+        return try {
+            val t = Typeface.createFromAsset(ctx.assets, "IthkuilBasic.ttf")
+            synchronized(cacheLock) { ithkuilTfCache = t }
+            t
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun isIthkuilKeyboardEnabled(): Boolean =
+        keyboards().any { it.isIthkuilSpecial() }
+
+    fun setIthkuilKeyboardEnabled(enabled: Boolean): Keyboard? {
+        val list = keyboards()
+        val existingIdx = list.indexOfFirst { it.isIthkuilSpecial() }
+        if (enabled) {
+            if (existingIdx >= 0) return list[existingIdx]
+            val savedRaw = prefs.getString("ithkuil_saved_kb", null)
+            val restored = if (!savedRaw.isNullOrBlank()) {
+                try {
+                    val kb = parseKb(JSONObject(savedRaw))
+                    kb.id = Keyboard.ITHKUIL_SPECIAL_ID
+                    if (!kb.customTheme) kb.theme = globalKeyboardTheme().copy()
+                    kb
+                } catch (_: Exception) {
+                    null
+                }
+            } else null
+            val target = restored ?: Keyboard.ithkuilSpecial(globalKeyboardTheme())
+            list.add(target)
+            writeKeyboards(list)
+            return target
+        } else {
+            if (existingIdx >= 0) {
+                val removed = list.removeAt(existingIdx)
+                prefs.edit().putString("ithkuil_saved_kb", kbToJson(removed).toString()).apply()
+                writeKeyboards(list)
+                val mru = keyboardMruIds()
+                if (mru.remove(removed.id)) saveKeyboardMruIds(mru)
+                if (prefs.getString("active", null) == removed.id) {
+                    val fallback = list.firstOrNull()?.id
+                    if (fallback != null) {
+                        prefs.edit().putString("active", fallback).apply()
+                    } else {
+                        prefs.edit().remove("active").apply()
+                    }
+                }
+            }
+            return null
+        }
+    }
+
+    fun resetIthkuilKeyboardToDefaults(): Keyboard {
+        prefs.edit().remove("ithkuil_saved_kb").apply()
+        val fresh = Keyboard.ithkuilSpecial(globalKeyboardTheme())
+        val list = keyboards()
+        val idx = list.indexOfFirst { it.isIthkuilSpecial() }
+        if (idx >= 0) {
+            list[idx] = fresh
+        } else {
+            list.add(fresh)
+        }
+        writeKeyboards(list)
+        return fresh
+    }
 
     fun typeface(name: String?): Typeface? {
         if (name == null) return null
@@ -1452,16 +1523,36 @@ class Store(private val ctx: Context) {
     }
 
     fun ensureDefaultKeyboards() {
-        if (prefs.getBoolean("default_qwerty_seeded", false)) return
-        val existing = keyboards()
-        val hasQwerty = existing.any { it.name.equals("QWERTY", ignoreCase = true) }
-        if (!hasQwerty) {
-            val q = Keyboard.qwerty("QWERTY", globalKeyboardTheme(), globalControls(), newKeyboardNumberRowMode())
-            existing.add(q)
-            writeKeyboards(existing)
-            if (prefs.getString("active", null) == null) setActive(q.id)
+        if (!prefs.getBoolean("default_qwerty_seeded", false)) {
+            val existing = keyboards()
+            val hasQwerty = existing.any { it.name.equals("QWERTY", ignoreCase = true) }
+            if (!hasQwerty) {
+                val q = Keyboard.qwerty("QWERTY", globalKeyboardTheme(), globalControls(), newKeyboardNumberRowMode())
+                existing.add(q)
+                writeKeyboards(existing)
+                if (prefs.getString("active", null) == null) setActive(q.id)
+            }
+            prefs.edit().putBoolean("default_qwerty_seeded", true).apply()
         }
-        prefs.edit().putBoolean("default_qwerty_seeded", true).apply()
+        migrateIthkuilLayoutIfNeeded()
+    }
+
+    private fun migrateIthkuilLayoutIfNeeded() {
+        val targetVer = 2
+        if (prefs.getInt("ithkuil_layout_ver", 1) >= targetVer) return
+        val list = keyboards()
+        val idx = list.indexOfFirst { it.isIthkuilSpecial() }
+        if (idx >= 0) {
+            val cur = list[idx]
+            cur.letterPages = Defaults.ithkuilLetterPages()
+            cur.symbols = Defaults.ithkuilSymbolPages()
+            cur.customControls = true
+            writeKeyboards(list)
+        }
+        prefs.edit()
+            .remove("ithkuil_saved_kb")
+            .putInt("ithkuil_layout_ver", targetVer)
+            .apply()
     }
 
     fun keyboards(): MutableList<Keyboard> {

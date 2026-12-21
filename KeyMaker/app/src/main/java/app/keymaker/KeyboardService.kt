@@ -322,7 +322,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
                             }
                         }
                     } else {
-                        showKeyPreview(holder.visual, t)
+                        showKeyPreview(holder.visual, t, holder.effectiveTf, holder.isScriptLigatureFont)
                         if (holds.isNotEmpty()) {
                             val r = Runnable {
                                 if (st.committed) return@Runnable
@@ -331,7 +331,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
                                 st.moved = false
                                 st.longTriggered = true
                                 hideKeyPreview(0L)
-                                val p = showPop(holder.visual, holds)
+                                val p = showPop(holder.visual, holds, holder.effectiveTf)
                                 st.pop = p
                                 highlight(p, if (p.scrollable) hitVisibleCell(p, st.lastRawX, st.lastRawY) else 0)
                                 vibrate(holder.visual, true)
@@ -445,6 +445,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
     private var activeTheme: Theme = Theme()
     private var t9Cfg: T9Config = T9Config()
     private var tf: Typeface? = null
+    private var ithkuilTf: Typeface? = null
 
     private var shift = 0
     private var lastShift = 0L
@@ -476,6 +477,8 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
     private val translateExecutor = Executors.newSingleThreadExecutor()
     private val translateGen = AtomicLong(0L)
     private var translateDebounceR: Runnable? = null
+    private var ithkuilQuery: String = ""
+    private var ithkuilAlphabeticMode: Boolean = false
     private val listNumPrefixRe = Regex("^\\d+[.)]\\s+$")
 
     // Smart MRU globe cycling state
@@ -653,7 +656,12 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         }
     }
 
-    private fun showKeyPreview(anchor: View, text: String) {
+    private fun showKeyPreview(
+        anchor: View,
+        text: String,
+        overrideTf: Typeface? = null,
+        isScriptLigatureFont: Boolean = false
+    ) {
         if (!activeTheme.keyPopup) return
         if (text.isEmpty() || Keyboard.isSpecial(text)) return
         if (!::overlay.isInitialized || !::frame.isInitialized || frame.width <= 0) return
@@ -678,9 +686,10 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         tv.setTextColor(bubbleFg)
         val popScale = th.popupScale.coerceIn(50, 150) / 100f
         val cpCount = text.codePointCount(0, text.length)
-        val baseSp = if (cpCount > 2) 18f else 28f
+        val baseSp = if (isScriptLigatureFont) 28f else if (cpCount > 2) 18f else 28f
         tv.textSize = baseSp * (th.textScale / 100f) * popScale
-        if (tf != null) tv.typeface = tf
+        val previewTf = overrideTf ?: tf
+        if (previewTf != null) tv.typeface = previewTf
 
         val unspec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         tv.measure(unspec, unspec)
@@ -847,6 +856,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         hideKeyPreview(0L)
         emojiSearchMode = false
         emojiSearchQuery = ""
+        ithkuilQuery = ""
         exitTranslateMode(rerender = false)
         if (::root.isInitialized) {
             panel = 0
@@ -881,6 +891,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
     override fun onWindowHidden() {
         emojiSearchMode = false
         emojiSearchQuery = ""
+        ithkuilQuery = ""
         exitTranslateMode(rerender = false)
         commitPendingMruKeyboard()
         dismissPop()
@@ -918,6 +929,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         activeTheme = kb?.let { store.effectiveTheme(it) } ?: store.globalKeyboardTheme()
         t9Cfg = store.effectiveT9Config(kb)
         tf = store.typeface(kb?.font)
+        ithkuilTf = if (kb?.isIthkuilSpecial() == true) store.ithkuilTypeface() else null
         t9.setKeyboard(kb)
         t9.ensureLoaded()
         openSpellSessionIfNeeded()
@@ -939,8 +951,11 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             variation != InputType.TYPE_TEXT_VARIATION_URI
     }
 
+    private fun isIthkuilPanelActive(): Boolean =
+        kb?.isIthkuilSpecial() == true && panel == 0 && !translateMode && !emojiSearchMode
+
     private fun shouldAutoCapitalize(): Boolean {
-        if (emojiSearchMode) return false
+        if (emojiSearchMode || isIthkuilPanelActive()) return false
         if (translateMode) {
             if (!activeTheme.autoCapStart && !activeTheme.autoCapSentence) return false
             if (mode != 0 || panel != 0) return false
@@ -1036,7 +1051,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
 
     private fun refreshT9() {
         if (!::topStrip.isInitialized) return
-        if (panel != 0 || kb == null || translateMode) {
+        if (panel != 0 || kb == null || translateMode || isIthkuilPanelActive()) {
             currentWord = ""
             currentPrevWord = ""
             currentPrev2Word = ""
@@ -1315,7 +1330,9 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
                 } else {
                     k.letterPages[letterPage.coerceIn(0, maxOf(0, k.letterPages.size - 1))]
                 }
-                val (pageView, holders) = buildPageHolders(p, k, tf, shift, false, th)
+                val curSymIdx = symPage.coerceIn(0, maxOf(0, k.symbols.size - 1))
+                val keyTfRes = ithkuilKeyTypefaceResolver(k, mode == 1, curSymIdx, p, tf, ithkuilTf)
+                val (pageView, holders) = buildPageHolders(p, k, tf, shift, false, th, keyTfRes)
                 val surf = TouchKeyboardSurface(this)
                 surf.setContent(pageView, holders)
                 touchSurface = surf
@@ -1344,6 +1361,11 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         if (emojiSearchMode && panel == 0) {
             topStrip.visibility = View.VISIBLE
             topStrip.addView(emojiSearchBar(k, th), FrameLayout.LayoutParams(MATCH, WRAP))
+            return
+        }
+        if (isIthkuilPanelActive()) {
+            topStrip.visibility = View.VISIBLE
+            topStrip.addView(ithkuilBar(k, th), FrameLayout.LayoutParams(MATCH, WRAP))
             return
         }
         val hasSnippet = panel == 0 && currentSnippetExpansion != null
@@ -1602,6 +1624,217 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             row.addView(ic("▶") { movePage(1) }, lp(if (showQuickPaste) dp(28) else dp(38), dp(40)))
         }
         return row
+    }
+
+    // ---------- Special Ithkuil Script Panel ----------
+    private fun commitIthkuilScriptText() {
+        val raw = ithkuilQuery
+        if (raw.isBlank()) return
+        val converted = IthkuilScriptRenderer.convertToScript(raw, ithkuilAlphabeticMode)
+        if (converted.isEmpty()) return
+        val toCommit = if (raw.endsWith(" ") && !converted.endsWith(" ")) "$converted " else converted
+        currentInputConnection?.commitText(toCommit, 1)
+        ithkuilQuery = ""
+        renderTopStrip()
+    }
+
+    private fun commitIthkuilLatinText() {
+        val raw = ithkuilQuery
+        if (raw.isBlank()) {
+            Toast.makeText(this, tr("Сначала введите текст"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        currentInputConnection?.commitText(raw, 1)
+        ithkuilQuery = ""
+        renderTopStrip()
+    }
+
+    private fun sendIthkuilAsImage() {
+        val raw = ithkuilQuery.trim()
+        if (raw.isEmpty()) {
+            Toast.makeText(this, tr("Сначала введите текст"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val scriptText = IthkuilScriptRenderer.convertToScript(raw, ithkuilAlphabeticMode)
+        val file = IthkuilScriptRenderer.renderToPngFile(this, scriptText, ithkuilTf)
+        if (file == null) {
+            Toast.makeText(this, tr("Не удалось создать изображение"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val uri = ExportProvider.uriFor(file.name)
+        val committed = IthkuilScriptRenderer.tryCommitPng(this, currentInputConnection, currentInputEditorInfo, uri)
+        if (committed) {
+            ithkuilQuery = ""
+            renderTopStrip()
+            return
+        }
+        val shared = IthkuilScriptRenderer.sharePngFallback(this, file.name, uri)
+        if (shared) {
+            ithkuilQuery = ""
+            renderTopStrip()
+        } else {
+            Toast.makeText(this, tr("Это поле не поддерживает вставку изображений"), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun ithkuilBar(k: Keyboard, th: Theme): View {
+        val outer = LinearLayout(this)
+        outer.orientation = LinearLayout.HORIZONTAL
+        outer.gravity = Gravity.CENTER_VERTICAL
+        outer.setPadding(dp(6), dp(4), dp(6), dp(4))
+        if (th.bgImage != null) outer.setBackgroundColor(0x44000000)
+
+        val fg = if (th.bgImage != null) 0xFFFFFFFF.toInt() else contrast(th.bg)
+        val hasText = ithkuilQuery.isNotBlank()
+        val scriptText = if (hasText) IthkuilScriptRenderer.convertToScript(ithkuilQuery, ithkuilAlphabeticMode) else ""
+
+        // Left column: Row 1 = Ithkuil rendered script preview; Row 2 = Latin input text field
+        val leftCol = LinearLayout(this)
+        leftCol.orientation = LinearLayout.VERTICAL
+
+        // Row 1: Ithkuil script preview above the text field
+        val previewBox = FrameLayout(this)
+        val prevBg = blendColor(th.bg, fg, 0.08f)
+        previewBox.background = roundedStroke(prevBg, withAlpha(th.accent, if (hasText) 55 else 24), 12, 1)
+        previewBox.setPadding(dp(10), dp(2), dp(10), dp(2))
+
+        if (!hasText) {
+            val phTv = TextView(this)
+            phTv.text = tr("Здесь появится надпись на Ифкуиле…")
+            phTv.textSize = 12.5f
+            phTv.setTextColor(withAlpha(fg, 52))
+            phTv.gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            phTv.maxLines = 1
+            phTv.ellipsize = TextUtils.TruncateAt.END
+            previewBox.addView(phTv, FrameLayout.LayoutParams(MATCH, MATCH))
+        } else {
+            val hs = HorizontalScrollView(this)
+            hs.isHorizontalScrollBarEnabled = false
+            hs.isFillViewport = true
+            val scriptTv = TextView(this)
+            scriptTv.text = scriptText.replace('\n', ' ')
+            scriptTv.textSize = 24f
+            scriptTv.setTextColor(fg)
+            scriptTv.gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            scriptTv.maxLines = 1
+            scriptTv.includeFontPadding = true
+            if (ithkuilTf != null) scriptTv.typeface = ithkuilTf
+            scriptTv.setOnClickListener {
+                vibrate(scriptTv)
+                commitIthkuilScriptText()
+            }
+            hs.addView(scriptTv, FrameLayout.LayoutParams(WRAP, MATCH))
+            hs.post { hs.fullScroll(View.FOCUS_RIGHT) }
+            previewBox.addView(hs, FrameLayout.LayoutParams(MATCH, MATCH))
+        }
+        leftCol.addView(previewBox, LinearLayout.LayoutParams(MATCH, dp(42)))
+
+        // Row 2: Text input field (like translator) + compact Morph/Alpha toggle
+        val pill = LinearLayout(this)
+        pill.orientation = LinearLayout.HORIZONTAL
+        pill.gravity = Gravity.CENTER_VERTICAL
+        pill.setPadding(dp(4), dp(2), dp(4), dp(2))
+        val pillBg = blendColor(th.bg, fg, 0.13f)
+        pill.background = roundedStroke(pillBg, withAlpha(th.accent, 65), 12, 1)
+
+        val modeChip = TextView(this)
+        modeChip.text = if (ithkuilAlphabeticMode) tr("Алф") else tr("Скрипт")
+        modeChip.textSize = 10.5f
+        modeChip.setTypeface(null, Typeface.BOLD)
+        modeChip.gravity = Gravity.CENTER
+        modeChip.setPadding(dp(7), dp(2), dp(7), dp(2))
+        if (ithkuilAlphabeticMode) {
+            modeChip.setTextColor(contrast(th.accent))
+            modeChip.background = rounded(th.accent, 8)
+        } else {
+            modeChip.setTextColor(fg)
+            modeChip.background = roundedStroke(blendColor(th.bg, fg, 0.16f), withAlpha(fg, 28), 8, 1)
+        }
+        modeChip.setOnClickListener {
+            vibrate(modeChip)
+            ithkuilAlphabeticMode = !ithkuilAlphabeticMode
+            renderTopStrip()
+        }
+        pill.addView(modeChip, LinearLayout.LayoutParams(WRAP, dp(24)).apply { rightMargin = dp(6) })
+
+        val qTv = TextView(this)
+        if (ithkuilQuery.isEmpty()) {
+            qTv.text = if (ithkuilAlphabeticMode) tr("Алфавитный ввод (имена)…") else tr("Введите текст на латинице…")
+            qTv.setTextColor(withAlpha(fg, 56))
+        } else {
+            qTv.text = ithkuilQuery.replace('\n', '↵') + "|"
+            qTv.setTextColor(fg)
+            qTv.setTypeface(null, Typeface.BOLD)
+        }
+        qTv.textSize = 14f
+        qTv.maxLines = 1
+        qTv.ellipsize = TextUtils.TruncateAt.START
+        pill.addView(qTv, LinearLayout.LayoutParams(0, WRAP, 1f))
+
+        if (ithkuilQuery.isNotEmpty()) {
+            val clr = TextView(this)
+            clr.text = "✕"
+            clr.textSize = 13.5f
+            clr.gravity = Gravity.CENTER
+            clr.setTextColor(fg)
+            clr.alpha = 0.70f
+            clr.setPadding(dp(6), dp(2), dp(6), dp(2))
+            clr.setOnClickListener {
+                vibrate(clr)
+                ithkuilQuery = ""
+                renderTopStrip()
+            }
+            pill.addView(clr, LinearLayout.LayoutParams(WRAP, MATCH))
+        }
+        leftCol.addView(pill, LinearLayout.LayoutParams(MATCH, dp(34)).apply { topMargin = dp(4) })
+
+        outer.addView(leftCol, LinearLayout.LayoutParams(0, WRAP, 1f))
+
+        // Right column: Top = Send as HD PNG image (🖼); Bottom = Send as typed Latin text (Abc)
+        val rightCol = LinearLayout(this)
+        rightCol.orientation = LinearLayout.VERTICAL
+
+        val imgBtn = TextView(this)
+        imgBtn.text = "🖼"
+        imgBtn.textSize = 19f
+        imgBtn.gravity = Gravity.CENTER
+        if (hasText) {
+            imgBtn.setTextColor(contrast(th.accent))
+            imgBtn.background = rounded(th.accent, 12)
+            imgBtn.alpha = 1f
+        } else {
+            imgBtn.setTextColor(fg)
+            imgBtn.background = roundedStroke(blendColor(th.bg, fg, 0.12f), withAlpha(fg, 25), 12, 1)
+            imgBtn.alpha = 0.55f
+        }
+        imgBtn.setOnClickListener {
+            vibrate(imgBtn)
+            sendIthkuilAsImage()
+        }
+        rightCol.addView(imgBtn, LinearLayout.LayoutParams(dp(50), dp(42)))
+
+        val latinBtn = TextView(this)
+        latinBtn.text = "Abc"
+        latinBtn.textSize = 12.5f
+        latinBtn.setTypeface(null, Typeface.BOLD)
+        latinBtn.gravity = Gravity.CENTER
+        if (hasText) {
+            latinBtn.setTextColor(fg)
+            latinBtn.background = roundedStroke(blendColor(th.bg, th.accent, 0.24f), withAlpha(th.accent, 75), 12, 1)
+            latinBtn.alpha = 1f
+        } else {
+            latinBtn.setTextColor(fg)
+            latinBtn.background = roundedStroke(blendColor(th.bg, fg, 0.12f), withAlpha(fg, 25), 12, 1)
+            latinBtn.alpha = 0.55f
+        }
+        latinBtn.setOnClickListener {
+            vibrate(latinBtn)
+            commitIthkuilLatinText()
+        }
+        rightCol.addView(latinBtn, LinearLayout.LayoutParams(dp(50), dp(34)).apply { topMargin = dp(4) })
+
+        outer.addView(rightCol, LinearLayout.LayoutParams(WRAP, WRAP).apply { leftMargin = dp(6) })
+        return outer
     }
 
     // ---------- Inline Gemini Neural Translator ----------
@@ -2669,7 +2902,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
     }
 
     // ---------- Long-press popup ----------
-    private fun showPop(anchor: View, items: List<String>): Pop {
+    private fun showPop(anchor: View, items: List<String>, overrideTf: Typeface? = null): Pop {
         dismissPop()
         hideKeyPreview(0L)
 
@@ -2697,7 +2930,8 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             tv.maxLines = 1
             tv.ellipsize = TextUtils.TruncateAt.END
             tv.setPadding(dp(8), dp(6), dp(8), dp(6))
-            if (!Keyboard.isSpecial(s) && tf != null) tv.typeface = tf
+            val popTf = overrideTf ?: tf
+            if (!Keyboard.isSpecial(s) && popTf != null) tv.typeface = popTf
             tv.measure(unspec, unspec)
             if (tv.measuredWidth > maxItemW) maxItemW = tv.measuredWidth
             tvs.add(tv)
@@ -2938,6 +3172,16 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             }
             return
         }
+        if (isIthkuilPanelActive()) {
+            if (ithkuilQuery.isNotEmpty()) {
+                val prevCp = ithkuilQuery.codePointBefore(ithkuilQuery.length)
+                ithkuilQuery = ithkuilQuery.dropLast(Character.charCount(prevCp))
+                renderTopStrip()
+            } else {
+                sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+            }
+            return
+        }
         if (emojiSearchMode) {
             if (emojiSearchQuery.isNotEmpty()) {
                 val prevCp = emojiSearchQuery.codePointBefore(emojiSearchQuery.length)
@@ -2997,6 +3241,25 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
                     renderTopStrip()
                 }
                 scheduleLiveTranslation(delayMs = 340L)
+            } else {
+                currentInputConnection?.commitText(" ", 1)
+            }
+            return
+        }
+        if (isIthkuilPanelActive()) {
+            if (ithkuilQuery.isNotEmpty()) {
+                if (ithkuilQuery.length < 400) ithkuilQuery += " "
+                if (mode == 1 && activeTheme.autoReturnFromSymbols) {
+                    mode = 0
+                    shift = 0
+                    render()
+                } else {
+                    if (shift == 1) {
+                        shift = 0
+                        refreshShiftInPlace()
+                    }
+                    renderTopStrip()
+                }
             } else {
                 currentInputConnection?.commitText(" ", 1)
             }
@@ -3141,6 +3404,17 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
             scheduleLiveTranslation(delayMs = if (fastPunct) 180L else 480L)
             return
         }
+        if (isIthkuilPanelActive()) {
+            if (ithkuilQuery.length < 400) {
+                ithkuilQuery += t
+            }
+            if (shift == 1) {
+                shift = 0
+                refreshShiftInPlace()
+            }
+            renderTopStrip()
+            return
+        }
         if (emojiSearchMode) {
             if (emojiSearchQuery.length < 36) {
                 emojiSearchQuery += t
@@ -3216,6 +3490,7 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
         shift = 0
         manualShiftOff = false
         lastAutoCorrect = null
+        ithkuilQuery = ""
         load()
         updateAutoCaps(renderIfChanged = false)
         render()
@@ -3426,6 +3701,13 @@ class KeyboardService : InputMethodService(), SpellCheckerSession.SpellCheckerSe
                 if (translateMode) {
                     finishCurrentTranslatedSentence(appendNewline = translateQuery.isBlank())
                     return
+                }
+                if (isIthkuilPanelActive()) {
+                    if (ithkuilQuery.isNotBlank()) {
+                        if (ithkuilQuery.length < 400) ithkuilQuery += "\n"
+                        renderTopStrip()
+                        return
+                    }
                 }
                 if (emojiSearchMode) {
                     emojiSearchMode = false

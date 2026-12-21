@@ -1,7 +1,10 @@
 package app.keymaker
 
 import android.annotation.SuppressLint
+import android.annotation.TargetApi
 import android.content.Context
+import android.net.Uri
+import android.os.Build
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
@@ -19,6 +22,7 @@ import android.view.ViewOutlineProvider
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputConnectionWrapper
+import android.view.inputmethod.InputContentInfo
 import android.widget.EditText
 import android.widget.TextView
 import kotlin.math.abs
@@ -34,7 +38,34 @@ class NoteEditText(ctx: Context) : EditText(ctx) {
     var onCheckboxToggle: ((lineStart: Int) -> Unit)? = null
     var allowBringIntoView: () -> Boolean = { false }
     var onShortTap: (() -> Unit)? = null
+    var onCommitImageUri: ((Uri) -> Unit)? = null
     var suppressAutoCapAtStart: Boolean = false
+
+    private fun shouldSuppressCapsAtCursor(): Boolean {
+        if (!suppressAutoCapAtStart) return false
+        val s = minOf(selectionStart, selectionEnd).coerceAtLeast(0)
+        val t = text?.toString() ?: ""
+        val prefix = t.substring(0, s.coerceAtMost(t.length))
+        return prefix.isEmpty() || prefix.all { it == ' ' || it == '\t' }
+    }
+
+    @TargetApi(25)
+    private inner class Api25NoteInputConnection(base: InputConnection) : InputConnectionWrapper(base, false) {
+        override fun getCursorCapsMode(reqModes: Int): Int =
+            if (shouldSuppressCapsAtCursor()) 0 else super.getCursorCapsMode(reqModes)
+
+        override fun commitContent(inputContentInfo: InputContentInfo, flags: Int, opts: Bundle?): Boolean {
+            val cb = onCommitImageUri ?: return super.commitContent(inputContentInfo, flags, opts)
+            if ((flags and InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION) != 0) {
+                try {
+                    inputContentInfo.requestPermission()
+                } catch (_: Exception) {
+                }
+            }
+            cb(inputContentInfo.contentUri)
+            return true
+        }
+    }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         val base = super.onCreateInputConnection(outAttrs) ?: return null
@@ -43,18 +74,13 @@ class NoteEditText(ctx: Context) : EditText(ctx) {
         if (suppressAutoCapAtStart) {
             ex.putBoolean("km_no_auto_cap_start", true)
         }
+        if (Build.VERSION.SDK_INT >= 25 && onCommitImageUri != null) {
+            outAttrs.contentMimeTypes = arrayOf("image/png", "image/jpeg", "image/*")
+            return Api25NoteInputConnection(base)
+        }
         return object : InputConnectionWrapper(base, false) {
-            override fun getCursorCapsMode(reqModes: Int): Int {
-                if (suppressAutoCapAtStart) {
-                    val s = minOf(selectionStart, selectionEnd).coerceAtLeast(0)
-                    val t = text?.toString() ?: ""
-                    val prefix = t.substring(0, s.coerceAtMost(t.length))
-                    if (prefix.isEmpty() || (prefix.all { it == ' ' || it == '\t' })) {
-                        return 0
-                    }
-                }
-                return super.getCursorCapsMode(reqModes)
-            }
+            override fun getCursorCapsMode(reqModes: Int): Int =
+                if (shouldSuppressCapsAtCursor()) 0 else super.getCursorCapsMode(reqModes)
         }
     }
 
